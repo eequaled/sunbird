@@ -15,6 +15,10 @@ use std::{
    path::Path,
    str::FromStr,
    sync::{
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
       Mutex,
       MutexGuard,
       PoisonError,
@@ -218,6 +222,7 @@ pub const FONTS: [&str; 3] = ["Inter", "Inter Display", "JetBrains Mono"];
 pub struct Recorder(Mutex<Option<State>>);
 
 pub static RECORDER: Recorder = Recorder(Mutex::new(None));
+static PANEL_UPDATES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn record(line: String) {
    RECORDER.with(|state| state.trace.push(line));
@@ -320,6 +325,10 @@ impl Recorder {
 
    pub fn dm_list(&self) -> Option<DmListLayoutSpec> {
       self.with(|state| state.dm_list.as_ref().map(|(_, layout)| layout.clone()))
+   }
+
+   pub fn panel_updates() -> usize {
+      PANEL_UPDATES.load(Ordering::Relaxed)
    }
 
    pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
@@ -648,6 +657,7 @@ impl Platform for Recorder {
          None => self.free(&format!("panel {id}")),
       }
       self.with(|state| state.panel = panel.cloned());
+      PANEL_UPDATES.fetch_add(1, Ordering::Relaxed);
    }
 
    fn remove_user_panel(&self, id: u64) {

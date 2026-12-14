@@ -54,6 +54,7 @@ use crate::{
       ACCOUNT,
       Host,
       RECORDER,
+      Recorder,
    },
    session::{
       Paths,
@@ -383,6 +384,13 @@ pub enum Change {
    /// The rest of the session arrives, with the presences of the friends
    /// [`User::befriend`] made.
    Presences,
+   /// Like [`Change::SignedIn`], but READY's sessions hold `activities`,
+   /// as JSON (an array of activity objects), in this device's session.
+   SessionsInReady { activities: &'static str },
+   /// The account's sessions are replaced, this device's session holding
+   /// `activities`, as JSON as above. An empty array is a session with no
+   /// activities, as when playback stops.
+   SessionsReplace { activities: &'static str },
    /// The account's settings change, as [`App::hide_game_activity`] makes
    /// them.
    Settings,
@@ -526,6 +534,9 @@ impl Change {
             streams: false,
          })
       };
+      let session = |activities: &str| {
+         format!(r#"{{"session_id":"{SESSION}","status":"online","activities":{activities}}}"#)
+      };
       let (event, data) = match self {
          Self::SignedIn => {
             let ready = Ready {
@@ -592,6 +603,18 @@ impl Change {
          Self::Blocked { user } => ("RELATIONSHIP_ADD", relationship(user, 2, false)),
          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
          Self::Forgiven { user } => ("RELATIONSHIP_REMOVE", relationship(user, 0, false)),
+         Self::SessionsInReady { activities } => {
+            (
+               "READY",
+               Ok(format!(
+                  r#"{{"user":{{"id":"{ACCOUNT}"}},"session_id":"{SESSION}","sessions":[{}]}}"#,
+                  session(activities)
+               )),
+            )
+         },
+         Self::SessionsReplace { activities } => {
+            ("SESSIONS_REPLACE", Ok(format!("[{}]", session(activities))))
+         },
          Self::Presences => {
             let friends = RECORDER
                .discord(|discord| discord.online_friends())
@@ -645,10 +668,20 @@ struct Caller {
 }
 
 /// What a plugin draws above the account's own panel.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
+pub struct PanelProgress {
+   pub value: f32,
+   pub start: String,
+   pub end:   String,
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Panel {
    pub title:    String,
    pub subtitle: String,
+   pub progress: Option<PanelProgress>,
+   /// Its buttons' labels, in the order it drew them.
+   pub buttons:  Vec<String>,
 }
 
 /// A gateway event Discord sends about a message.
@@ -1552,6 +1585,21 @@ impl App {
       );
    }
 
+   /// Delivers `change` when the running build has its event registered,
+   /// and reports whether it was delivered. A scenario can return early
+   /// when a pinned build does not register an optional event.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   #[must_use]
+   pub fn try_change(&self, change: Change) -> bool {
+      self
+         .session
+         .receive(&change.frame())
+         .expect("the plugin settles")
+   }
+
    /// Has `caller` start a call in `dm` that rings the account, and tells
    /// whether Discord then rings for it.
    ///
@@ -1618,6 +1666,18 @@ impl App {
          Panel {
             title:    panel.title,
             subtitle: panel.subtitle,
+            progress: panel.progress.map(|progress| {
+               PanelProgress {
+                  value: progress.value,
+                  start: progress.start,
+                  end:   progress.end,
+               }
+            }),
+            buttons:  panel
+               .buttons
+               .into_iter()
+               .map(|button| button.label)
+               .collect(),
          }
       })
    }
@@ -1632,6 +1692,25 @@ impl App {
    pub fn dm_section(&self, event: DmSectionEvent) {
       phoenix_runtime::wasm_dm_section(None, event);
       self.settle();
+   }
+
+   /// How many times the plugin has drawn or updated its user panel.
+   #[must_use]
+   pub fn panel_updates(&self) -> usize {
+      Recorder::panel_updates()
+   }
+
+   /// Presses the user panel's button `index`, counted from 0 as
+   /// [`Panel::buttons`] lists them.
+   ///
+   /// # Panics
+   ///
+   /// When no panel is drawn, it has no such button, or the plugin is still
+   /// running ten seconds later.
+   pub fn press_panel_button(&self, index: usize) {
+      let id = RECORDER.panel().expect("a panel is drawn").buttons[index].id;
+      phoenix_runtime::wasm_button_pressed(id);
+      self.session.wait().expect("the plugin settles");
    }
 
    /// Delivers `event` with `message` and returns the message Discord then
