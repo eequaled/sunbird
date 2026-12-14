@@ -471,13 +471,21 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
 
 /// Opens `url` in the system's default browser / handler.
 pub fn open_url(url: &str) -> Result<(), Error> {
-   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
-   {
+   if !supported_url(url) {
       return Err(Error::Platform {
-         message: format!("refusing to open non-web URL: {url}"),
+         message: format!("refusing to open an unsafe or unsupported URL: {url}"),
       });
    }
    Os::open(url)
+}
+
+fn supported_url(url: &str) -> bool {
+   url.starts_with("https://")
+      || url.starts_with("http://")
+      || url.starts_with("discord://")
+      || url.strip_prefix("spotify:track:").is_some_and(|id| {
+         id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+      })
 }
 
 type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
@@ -606,6 +614,9 @@ mod tests {
    fn rejects_unsafe_url_schemes() {
       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
       assert!(open_url("javascript:alert(1)").is_err());
+      assert!(supported_url("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+      assert!(!supported_url("spotify:artist:4uLU6hMCjMI75M1A2tKUQC"));
+      assert!(!supported_url("spotify:track:short"));
    }
 
    #[test]

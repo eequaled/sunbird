@@ -61,6 +61,10 @@ world with-gateway-send {
    import gateway-send;
 }
 
+world with-spotify {
+   import spotify;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -71,6 +75,7 @@ world plugin {
    include with-messages;
    include with-native;
    include with-gateway-send;
+   include with-spotify;
    export settings-handler;
    export ui-handler;
    export menu-handler;

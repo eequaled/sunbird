@@ -104,6 +104,7 @@ use crate::{
             native,
             rewrite,
             settings,
+            spotify,
             storage,
             stores,
             tweaks,
@@ -1921,6 +1922,126 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          Err(err) => Err(http::FetchError::Network(err.to_string())),
       }
    }
+}
+
+/// A player call's platform answer as the interface names it.
+fn spotify_error(error: crate::SpotifyError) -> spotify::SpotifyError {
+   match error {
+      crate::SpotifyError::Unavailable => spotify::SpotifyError::Unavailable,
+      crate::SpotifyError::NoDevice => spotify::SpotifyError::NoDevice,
+      crate::SpotifyError::PremiumRequired => spotify::SpotifyError::PremiumRequired,
+      crate::SpotifyError::Failed => spotify::SpotifyError::Failed,
+   }
+}
+
+/// The interface's repeat state as the platform names it.
+fn spotify_repeat(repeat: crate::SpotifyRepeat) -> spotify::RepeatState {
+   match repeat {
+      crate::SpotifyRepeat::Off => spotify::RepeatState::Off,
+      crate::SpotifyRepeat::Context => spotify::RepeatState::Context,
+      crate::SpotifyRepeat::Track => spotify::RepeatState::Track,
+   }
+}
+
+/// The platform's repeat state as the interface names it in reverse.
+fn repeat_of(repeat: spotify::RepeatState) -> crate::SpotifyRepeat {
+   match repeat {
+      spotify::RepeatState::Off => crate::SpotifyRepeat::Off,
+      spotify::RepeatState::Context => crate::SpotifyRepeat::Context,
+      spotify::RepeatState::Track => crate::SpotifyRepeat::Track,
+   }
+}
+
+impl spotify::Host for Guest {}
+
+impl<T: Send> spotify::HostWithStore<T> for HasSelf<Guest> {
+   async fn state(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<spotify::PlayerState, spotify::SpotifyError> {
+      let state = off_thread(&owner(accessor), || {
+         crate::platform()
+            .ok_or(crate::SpotifyError::Unavailable)?
+            .spotify_state()
+      })
+      .await
+      .ok_or(spotify::SpotifyError::Failed)?
+      .map_err(spotify_error)?;
+      Ok(spotify::PlayerState {
+         is_playing: state.is_playing,
+         progress_ms: state.progress_ms,
+         duration_ms: state.duration_ms,
+         track_id: state.track_id,
+         item_type: state.item_type,
+         title: state.title,
+         artists: state.artists,
+         album_id: state.album_id,
+         album_name: state.album_name,
+         image_url: state.image_url,
+         shuffle: state.shuffle,
+         repeat: spotify_repeat(state.repeat),
+         volume_percent: state.volume_percent,
+         device_name: state.device_name,
+      })
+   }
+
+   async fn play(accessor: &Accessor<T, Self>) -> Result<(), spotify::SpotifyError> {
+      control(accessor, |platform| platform.spotify_play()).await
+   }
+
+   async fn pause(accessor: &Accessor<T, Self>) -> Result<(), spotify::SpotifyError> {
+      control(accessor, |platform| platform.spotify_pause()).await
+   }
+
+   async fn next(accessor: &Accessor<T, Self>) -> Result<(), spotify::SpotifyError> {
+      control(accessor, |platform| platform.spotify_next()).await
+   }
+
+   async fn previous(accessor: &Accessor<T, Self>) -> Result<(), spotify::SpotifyError> {
+      control(accessor, |platform| platform.spotify_previous()).await
+   }
+
+   async fn seek(
+      accessor: &Accessor<T, Self>,
+      position_ms: u64,
+   ) -> Result<(), spotify::SpotifyError> {
+      control(accessor, move |platform| platform.spotify_seek(position_ms)).await
+   }
+
+   async fn set_shuffle(
+      accessor: &Accessor<T, Self>,
+      on: bool,
+   ) -> Result<(), spotify::SpotifyError> {
+      control(accessor, move |platform| platform.spotify_set_shuffle(on)).await
+   }
+
+   async fn set_repeat(
+      accessor: &Accessor<T, Self>,
+      state: spotify::RepeatState,
+   ) -> Result<(), spotify::SpotifyError> {
+      let repeat = repeat_of(state);
+      control(accessor, move |platform| platform.spotify_set_repeat(repeat)).await
+   }
+
+   async fn set_volume(
+      accessor: &Accessor<T, Self>,
+      percent: u32,
+   ) -> Result<(), spotify::SpotifyError> {
+      control(accessor, move |platform| platform.spotify_set_volume(percent)).await
+   }
+}
+
+/// Runs one player control off the plugin's thread, naming its refusal.
+async fn control<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   run: impl FnOnce(&dyn crate::Platform) -> Result<(), crate::SpotifyError> + Send + 'static,
+) -> Result<(), spotify::SpotifyError> {
+   off_thread(&owner(accessor), move || {
+      let platform = crate::platform().ok_or(crate::SpotifyError::Unavailable)?;
+      run(&*platform)
+   })
+   .await
+   .ok_or(spotify::SpotifyError::Failed)?
+   .map_err(spotify_error)
 }
 
 impl native::Host for Guest {

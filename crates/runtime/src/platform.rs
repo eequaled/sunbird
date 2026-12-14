@@ -135,6 +135,50 @@ pub struct PanelSpec {
    pub buttons:  Vec<PanelButtonSpec>,
 }
 
+/// How playback repeats, as a player reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpotifyRepeat {
+   #[default]
+   Off,
+   Context,
+   Track,
+}
+
+/// The signed-in account's Spotify player state, as the platform reads it.
+/// No credential rides along: a platform that cannot read its player's state
+/// refuses with [`SpotifyError::Unavailable`] instead.
+#[derive(Clone, Debug, Default)]
+pub struct SpotifyState {
+   pub is_playing:     bool,
+   pub progress_ms:    Option<u64>,
+   pub duration_ms:    Option<u64>,
+   pub track_id:       Option<String>,
+   pub item_type:      Option<String>,
+   pub title:          String,
+   pub artists:        String,
+   pub album_id:       Option<String>,
+   pub album_name:     Option<String>,
+   pub image_url:      Option<String>,
+   pub shuffle:        bool,
+   pub repeat:         SpotifyRepeat,
+   pub volume_percent: Option<u32>,
+   pub device_name:    Option<String>,
+}
+
+/// Why a Spotify player call could not be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotifyError {
+   /// This platform has no Spotify player to steer, the account has no
+   /// linked Spotify, or nothing is loaded.
+   Unavailable,
+   /// No device is playing, so there is nothing to steer.
+   NoDevice,
+   /// Spotify refused the control because the account has no Premium.
+   PremiumRequired,
+   /// Any other refusal, including a network failure.
+   Failed,
+}
+
 /// Why the platform could not do what a wasm plugin asked.
 #[derive(Clone, Copy, Debug)]
 pub enum UiRefusal {
@@ -1024,6 +1068,53 @@ pub trait Platform: Sync {
 
    /// Runs `sql` with `args` bound to its `?`s over the cache at `database`.
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError>;
+
+   /// The signed-in account's Spotify player state, or why there is none to
+   /// read. Platforms without a player refuse with
+   /// [`SpotifyError::Unavailable`].
+   fn spotify_state(&self) -> Result<SpotifyState, SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Starts the account's Spotify playback on its active device.
+   fn spotify_play(&self) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Pauses the account's Spotify playback.
+   fn spotify_pause(&self) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Skips to the next track in the account's Spotify playback.
+   fn spotify_next(&self) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Goes back in the account's Spotify playback.
+   fn spotify_previous(&self) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Moves playback to `position_ms` in the current track.
+   fn spotify_seek(&self, _position_ms: u64) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Turns shuffle on or off in the account's Spotify playback.
+   fn spotify_set_shuffle(&self, _on: bool) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Sets how the account's Spotify playback repeats.
+   fn spotify_set_repeat(&self, _repeat: SpotifyRepeat) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
+
+   /// Sets the active Spotify device's volume, 0 to 100.
+   fn spotify_set_volume(&self, _percent: u32) -> Result<(), SpotifyError> {
+      Err(SpotifyError::Unavailable)
+   }
 
    /// Sends `method path` with Phoenix's session headers and waits for the
    /// answer.

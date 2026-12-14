@@ -31,6 +31,7 @@ use crate::remote::{
 
 const MAX_ENTRIES: usize = 256;
 const MAX_BODY: usize = 128 << 10;
+const CONNECTIONS_PATH: &str = "/users/@me/connections";
 
 static LOG: Mutex<VecDeque<Exchange>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,9 +103,25 @@ impl Body {
       let text = String::from_utf8_lossy(kept).into_owned();
       Self {
          size:      bytes.len(),
-         text:      (!secret(path, &text)).then_some(text),
+         text:      (!(secret_path(path) || secret(path, &text))).then_some(text),
          truncated: kept.len() < bytes.len(),
       }
+   }
+}
+
+fn secret_path(path: &str) -> bool {
+   let path = path.split(['?', '#']).next().unwrap_or(path);
+   path == CONNECTIONS_PATH
+      || path
+         .strip_prefix(CONNECTIONS_PATH)
+         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn logged_path(path: &str) -> String {
+   if secret_path(path) {
+      format!("{CONNECTIONS_PATH}/[redacted]")
+   } else {
+      path.to_owned()
    }
 }
 
@@ -115,6 +132,7 @@ impl Body {
 pub(crate) fn secret(path: &str, text: &str) -> bool {
    path.starts_with("/auth/")
       || path.starts_with("/oauth2/")
+      || secret_path(path)
       || ["\"token\"", "\"password\"", "\"access_token\""]
          .iter()
          .any(|key| text.contains(key))
@@ -152,7 +170,7 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
    let entry = Exchange {
       id,
       method: method.to_owned(),
-      path: path.to_owned(),
+      path: logged_path(path),
       time,
       request: Body::of(path, body),
       request_headers: headers(sent),
@@ -306,6 +324,34 @@ mod tests {
          Body::of("/users/@me/connections", b"[{\"access_token\":\"x\"}]")
             .text
             .is_none()
+      );
+      assert!(
+         Body::of(
+            "/users/@me/connections",
+            b"[{\"type\":\"spotify\",\"id\":\"private-account-id\"}]"
+         )
+         .text
+         .is_none()
+      );
+      assert!(
+         Body::of(
+            "/users/@me/connections/spotify/private-account-id/access-token",
+            b"{\"access_token\":\"x\"}"
+         )
+         .text
+         .is_none()
+      );
+      assert_eq!(
+         logged_path("/users/@me/connections/spotify/private-account-id/access-token?x=1"),
+         "/users/@me/connections/[redacted]"
+      );
+      assert_eq!(
+         logged_path("/users/@me/connections?with_mutual_guilds=true"),
+         "/users/@me/connections/[redacted]"
+      );
+      assert_eq!(
+         logged_path("/users/@me/connections-something"),
+         "/users/@me/connections-something"
       );
       assert_eq!(
          Body::of("/users/@me", b"{\"id\":\"1\"}").text.as_deref(),

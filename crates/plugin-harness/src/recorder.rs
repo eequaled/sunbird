@@ -47,6 +47,9 @@ use phoenix_runtime::{
    Picker,
    Platform,
    ShortcutSpec,
+   SpotifyError,
+   SpotifyRepeat,
+   SpotifyState,
    ThemeInfo,
    Tweak,
    UiRefusal,
@@ -130,6 +133,10 @@ struct State {
    buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
    /// The keys the user holds down.
    held:     HeldKeys,
+   /// The Spotify player state a scenario scripts, `None` for no player.
+   spotify:  Option<SpotifyState>,
+   /// The Spotify controls plugins asked for, in order.
+   spotify_actions: Vec<String>,
    discord:  Discord,
 }
 
@@ -256,6 +263,8 @@ impl Recorder {
             picks:    VecDeque::new(),
             buttons:  Vec::new(),
             held:     HeldKeys::default(),
+            spotify:  None,
+            spotify_actions: Vec::new(),
             discord:  Discord::default(),
          }
       }))
@@ -333,6 +342,16 @@ impl Recorder {
 
    pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
       self.with(|state| state.web.push((url.to_owned(), status, body)));
+   }
+
+   /// Scripts the Spotify player state every later read gets.
+   pub fn spotify(&self, state: Option<SpotifyState>) {
+      self.with(|held| held.spotify = state);
+   }
+
+   /// The Spotify controls plugins asked for, in order.
+   pub fn spotify_actions(&self) -> Vec<String> {
+      self.with(|state| state.spotify_actions.clone())
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
@@ -419,6 +438,26 @@ impl Recorder {
 
    pub fn trace(&self) -> Vec<String> {
       self.with(|state| state.trace.clone())
+   }
+
+   /// Records one Spotify control and applies it to the scripted state, or
+   /// refuses it as a host without the player would.
+   fn spotify_control(
+      &self,
+      action: &str,
+      apply: impl FnOnce(&mut SpotifyState),
+   ) -> Result<(), SpotifyError> {
+      self.asked(format!("spotify {action}"), |host| {
+         host.desktop().then_some(()).ok_or(SpotifyError::Unavailable)
+      })?;
+      self.with(|held| {
+         let Some(state) = held.spotify.as_mut() else {
+            return Err(SpotifyError::Unavailable);
+         };
+         held.spotify_actions.push(action.to_owned());
+         apply(state);
+         Ok(())
+      })
    }
 }
 
@@ -530,6 +569,54 @@ impl Platform for Recorder {
    fn voice(&self, action: VoiceAction) -> Result<(), DiscordError> {
       self.asked(format!("voice {action:?}"), |host| {
          host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })
+   }
+
+   fn spotify_state(&self) -> Result<SpotifyState, SpotifyError> {
+      self.asked("spotify state".to_owned(), |host| {
+         host.desktop().then_some(()).ok_or(SpotifyError::Unavailable)
+      })?;
+      self.with(|state| state.spotify.clone())
+         .ok_or(SpotifyError::Unavailable)
+   }
+
+   fn spotify_play(&self) -> Result<(), SpotifyError> {
+      self.spotify_control("play", |state| state.is_playing = true)
+   }
+
+   fn spotify_pause(&self) -> Result<(), SpotifyError> {
+      self.spotify_control("pause", |state| state.is_playing = false)
+   }
+
+   fn spotify_next(&self) -> Result<(), SpotifyError> {
+      self.spotify_control("next", |_| {})
+   }
+
+   fn spotify_previous(&self) -> Result<(), SpotifyError> {
+      self.spotify_control("previous", |_| {})
+   }
+
+   fn spotify_seek(&self, position_ms: u64) -> Result<(), SpotifyError> {
+      self.spotify_control(&format!("seek {position_ms}"), |state| {
+         state.progress_ms = Some(position_ms);
+      })
+   }
+
+   fn spotify_set_shuffle(&self, on: bool) -> Result<(), SpotifyError> {
+      self.spotify_control(&format!("shuffle {on}"), |state| {
+         state.shuffle = on;
+      })
+   }
+
+   fn spotify_set_repeat(&self, repeat: SpotifyRepeat) -> Result<(), SpotifyError> {
+      self.spotify_control(&format!("repeat {repeat:?}"), |state| {
+         state.repeat = repeat;
+      })
+   }
+
+   fn spotify_set_volume(&self, percent: u32) -> Result<(), SpotifyError> {
+      self.spotify_control(&format!("volume {percent}"), |state| {
+         state.volume_percent = Some(percent);
       })
    }
 

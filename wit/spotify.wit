@@ -1,0 +1,61 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `spotify` grant. The host controls the signed-in account's own
+/// Spotify playback and reports its player state. No credential crosses this
+/// interface: the host keeps whatever Spotify asks for in memory only, and a
+/// plugin gets back a state or an error to show the user.
+interface spotify {
+   enum repeat-state { off, context, track }
+
+   record player-state {
+      /// Whether music is playing, as opposed to paused.
+      is-playing: bool,
+      /// Where in the track playback is, in milliseconds.
+      progress-ms: option<u64>,
+      /// The track's length in milliseconds, when the player names one.
+      duration-ms: option<u64>,
+      /// The track's Spotify id, when it has one (never for a local file).
+      track-id: option<string>,
+      /// Spotify's item type, for example `track`, `episode`, or `ad`.
+      item-type: option<string>,
+      title: string,
+      /// The track's artists, joined the way Spotify joins them.
+      artists: string,
+      album-id: option<string>,
+      album-name: option<string>,
+      /// The cover art picture's URL, when the player has one.
+      image-url: option<string>,
+      shuffle: bool,
+      repeat: repeat-state,
+      /// The active device's volume, 0 to 100, when it reports one.
+      volume-percent: option<u32>,
+      /// The active device's name, when it has one.
+      device-name: option<string>,
+   }
+
+   /// Why a call could not be made. `unavailable` covers a platform without
+   /// Spotify, an account with no linked Spotify, and a player with nothing
+   /// loaded, so a panel can simply leave its controls out.
+   variant spotify-error {
+      unavailable,
+      /// No device is playing, so there is nothing to steer.
+      no-device,
+      /// Spotify refused the control because the account has no Premium.
+      premium-required,
+      /// Any other refusal, including a network failure.
+      failed,
+   }
+
+   /// The account's current player state.
+   state: async func() -> result<player-state, spotify-error>;
+   play: async func() -> result<_, spotify-error>;
+   pause: async func() -> result<_, spotify-error>;
+   next: async func() -> result<_, spotify-error>;
+   previous: async func() -> result<_, spotify-error>;
+   /// Moves playback to `position-ms` in the current track.
+   seek: async func(position-ms: u64) -> result<_, spotify-error>;
+   set-shuffle: async func(on: bool) -> result<_, spotify-error>;
+   set-repeat: async func(state: repeat-state) -> result<_, spotify-error>;
+   /// Sets the active device's volume, 0 to 100.
+   set-volume: async func(percent: u32) -> result<_, spotify-error>;
+}

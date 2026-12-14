@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native"
+       discord-write, http, messages, hooks, native, spotify"
    )]
    Unknown(String),
 }
@@ -60,6 +60,9 @@ pub enum Permission {
    /// `phoenix.native` and the plugin's own native library, which reaches
    /// anything. Granted only once the user accepts it (`crate::native`).
    Native,
+   /// The account's own Spotify playback, through the host's Spotify
+   /// access. No credential crosses the boundary.
+   Spotify,
 }
 
 impl Permission {
@@ -75,6 +78,7 @@ impl Permission {
          Self::Messages => "Messages",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
+         Self::Spotify => "Spotify playback",
       }
    }
 
@@ -90,6 +94,7 @@ impl Permission {
          Self::Messages => "read and rewrite",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
+         Self::Spotify => "the account's own Spotify",
       }
    }
 }
@@ -106,6 +111,7 @@ impl fmt::Display for Permission {
          Self::Messages => "messages",
          Self::Hooks => "hooks",
          Self::Native => "native",
+         Self::Spotify => "spotify",
       })
    }
 }
@@ -124,6 +130,7 @@ impl FromStr for Permission {
          "messages" => Ok(Self::Messages),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
+         "spotify" => Ok(Self::Spotify),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }
@@ -509,11 +516,12 @@ impl Permissions {
       !links.0.is_empty() && links.0.values().all(|found| self.refused(found).is_none())
    }
 
-   /// Whether the plugin may open `url` in the browser: Discord's own links,
-   /// or any web link with `http`.
+   /// Whether the plugin may open `url` in the system handler: Discord's own
+   /// links, any web link with `http`, or a Spotify track URI with `spotify`.
    #[must_use]
    pub fn link(&self, url: &str) -> bool {
       url.starts_with("discord://")
+         || (self.allows(Permission::Spotify) && spotify_track_uri(url))
          || url_hosts(url).is_some_and(|found| self.refused(&found).is_none())
    }
 
@@ -565,6 +573,11 @@ impl Permissions {
    }
 }
 
+fn spotify_track_uri(uri: &str) -> bool {
+   uri.strip_prefix("spotify:track:")
+      .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -579,6 +592,18 @@ mod tests {
       assert!(!none.link("file:///C:/Windows/notepad.exe"));
       let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
       assert!(http.link("https://lens.google.com/uploadbyurl?url=x"));
+   }
+
+   #[test]
+   fn spotify_track_uris_need_the_spotify_grant_and_a_track_id() {
+      let none = Permissions::Declared(BTreeSet::new());
+      let spotify = Permissions::Declared(BTreeSet::from([Permission::Spotify]));
+      let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+      assert!(!none.link(uri));
+      assert!(spotify.link(uri));
+      assert!(!spotify.link("spotify:artist:4uLU6hMCjMI75M1A2tKUQC"));
+      assert!(!spotify.link("spotify:track:4uLU6hMCjMI75M1A2tKUQC?url=https://example.org"));
+      assert!(!spotify.link("spotify://track/4uLU6hMCjMI75M1A2tKUQC"));
    }
 
    #[test]

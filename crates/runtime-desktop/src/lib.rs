@@ -175,6 +175,9 @@ use phoenix_runtime::{
    Platform,
    Plugin,
    ShortcutSpec,
+   SpotifyError,
+   SpotifyRepeat,
+   SpotifyState,
    Started,
    ThemeInfo,
    Tweak,
@@ -912,6 +915,42 @@ impl Platform for Desktop {
 
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
+   }
+
+   fn spotify_state(&self) -> Result<SpotifyState, SpotifyError> {
+      spotify::player_state()
+   }
+
+   fn spotify_play(&self) -> Result<(), SpotifyError> {
+      spotify::play()
+   }
+
+   fn spotify_pause(&self) -> Result<(), SpotifyError> {
+      spotify::pause()
+   }
+
+   fn spotify_next(&self) -> Result<(), SpotifyError> {
+      spotify::next()
+   }
+
+   fn spotify_previous(&self) -> Result<(), SpotifyError> {
+      spotify::previous()
+   }
+
+   fn spotify_seek(&self, position_ms: u64) -> Result<(), SpotifyError> {
+      spotify::seek(position_ms)
+   }
+
+   fn spotify_set_shuffle(&self, on: bool) -> Result<(), SpotifyError> {
+      spotify::set_shuffle(on)
+   }
+
+   fn spotify_set_repeat(&self, repeat: SpotifyRepeat) -> Result<(), SpotifyError> {
+      spotify::set_repeat(repeat)
+   }
+
+   fn spotify_set_volume(&self, percent: u32) -> Result<(), SpotifyError> {
+      spotify::set_volume(percent)
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]

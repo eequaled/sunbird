@@ -30,6 +30,7 @@ use phoenix_runtime::{
    PageSpec,
    PluginState,
    Rendered,
+   SpotifyState,
    Tweak,
    arguments::Input,
    discord::{
@@ -679,6 +680,8 @@ pub struct PanelProgress {
 pub struct Panel {
    pub title:    String,
    pub subtitle: String,
+   /// The picture URL it drew before the title, when it drew one.
+   pub image:    Option<String>,
    pub progress: Option<PanelProgress>,
    /// Its buttons' labels, in the order it drew them.
    pub buttons:  Vec<String>,
@@ -1435,6 +1438,18 @@ impl App {
       RECORDER.web(url, status, body);
    }
 
+   /// Scripts the Spotify player state, as a linked account's player would
+   /// report it. Without one, Spotify calls refuse as they do unlinked.
+   pub fn spotify(&self, state: Option<SpotifyState>) {
+      RECORDER.spotify(state);
+   }
+
+   /// The Spotify controls the plugin asked for, in order.
+   #[must_use]
+   pub fn spotify_actions(&self) -> Vec<String> {
+      RECORDER.spotify_actions()
+   }
+
    /// Runs the plugin's slash command `name` with `typed` after it, and
    /// returns what it leaves to do. A reply is toasted.
    ///
@@ -1666,6 +1681,7 @@ impl App {
          Panel {
             title:    panel.title,
             subtitle: panel.subtitle,
+            image:    panel.image,
             progress: panel.progress.map(|progress| {
                PanelProgress {
                   value: progress.value,
@@ -2000,6 +2016,28 @@ impl Page<'_> {
          .collect()
    }
 
+   /// The dialog footer's buttons, when this page is a dialog.
+   #[must_use]
+   pub fn footer_buttons(&self) -> Vec<&str> {
+      let Some(footer) = self
+         .spec
+         .dialog
+         .as_ref()
+         .and_then(|dialog| dialog.footer.as_ref())
+      else {
+         return Vec::new();
+      };
+      let mut found = Vec::new();
+      let mut rest = vec![footer];
+      while let Some(node) = rest.pop() {
+         if let PageKind::Button { label, .. } = &node.kind {
+            found.push(label.as_str());
+         }
+         rest.extend(node.children.iter().rev());
+      }
+      found
+   }
+
    fn buttons_with_keys(&self) -> Vec<(u32, &str)> {
       self
          .nodes()
@@ -2063,6 +2101,26 @@ impl Page<'_> {
          entries.iter().map(|e| e.value.as_str()).collect::<Vec<_>>()
       );
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(key, value.to_owned()));
+      self.app.settle();
+   }
+
+   /// Drags its slider `slider`, counted from 0 from the top, to `value`.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such slider, or the plugin is still running ten seconds
+   /// later.
+   pub fn slide(&self, slider: usize, value: f64) {
+      let keys = self
+         .nodes()
+         .into_iter()
+         .filter(|node| matches!(node.kind, PageKind::Slider { .. }))
+         .map(|node| node.key)
+         .collect::<Vec<u32>>();
+      phoenix_runtime::wasm_page_event(
+         self.id,
+         PageEvent::Typed(keys[slider], value.to_string()),
+      );
       self.app.settle();
    }
 
