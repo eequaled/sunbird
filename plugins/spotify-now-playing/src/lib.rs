@@ -226,6 +226,8 @@ const REPEAT_PATH: &str = "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 
    0-1 .45-1 1v4c0 .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 \
    2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 1-1v-4c0-.55-.45-1-1-1s-1 \
    .45-1 1v3z";
+const TUNE_PATH: &str = "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 \
+   9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z";
 const COPY_PATH: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 \
    2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
 const OPEN_PATH: &str = "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 \
@@ -342,7 +344,9 @@ fn drawn(
          icon: icon_svg,
          active,
       });
-   } else if track.link.is_some() {
+      buttons.push(button(OPEN_MENU, "Seek and volume", TUNE_PATH, false));
+   }
+   if track.link.is_some() {
       buttons.push(button(COPY_LINK, "Copy track link", COPY_PATH, false));
       buttons.push(button(OPEN_LINK, "Open in Spotify", OPEN_PATH, false));
    }
@@ -596,24 +600,28 @@ async fn cover(id: &str) -> Option<String> {
       .filter(|url| url.starts_with("https://i.scdn.co/"))
 }
 
-/// Whether `track` is the one already showing, player-folded fields aside.
+/// Whether `track` is the same song already showing (ignoring drifting activity timestamps).
 fn same_track(shown: &Track, track: &Track) -> bool {
-   shown.track_id == track.track_id
-      && shown.start == track.start
-      && shown.end == track.end
-      && shown.title == track.title
+   match (&shown.track_id, &track.track_id) {
+      (Some(a), Some(b)) => a == b,
+      (None, None) => shown.title == track.title && shown.artists == track.artists,
+      _ => false,
+   }
 }
 
 /// Replace the displayed activity. Start one clock loop only when the track
-/// changes, so repeated session updates do not accumulate redraw loops.
+/// changes, so repeated session updates do not accumulate redraw loops or reset
+/// expanded cover state when timestamps shift on pause/seek.
 fn update_track(track: Option<Track>) -> Option<Track> {
    STATE.with_borrow_mut(|state| {
-      let same = match (&state.track, &track) {
-         (Some(shown), Some(incoming)) => same_track(shown, incoming),
-         (None, None) => true,
-         _ => false,
-      };
-      if same {
+      if let (Some(shown), Some(incoming)) = (&mut state.track, &track)
+         && same_track(shown, incoming)
+      {
+         shown.start = incoming.start;
+         shown.end = incoming.end;
+         return None;
+      }
+      if state.track.is_none() && track.is_none() {
          return None;
       }
       state.epoch += 1;
@@ -1016,9 +1024,14 @@ impl Plugin for SpotifyNowPlaying {
             redraw();
          },
          (SHUFFLE, ui_handler::Event::Press) => {
-            let on = STATE.with_borrow(|state| {
-               state.player.as_ref().map_or(true, |player| !player.shuffle)
+            let on = STATE.with_borrow_mut(|state| {
+               let on = state.player.as_ref().map_or(true, |player| !player.shuffle);
+               if let Some(player) = &mut state.player {
+                  player.shuffle = on;
+               }
+               on
             });
+            redraw();
             control(spotify::set_shuffle(on)).await;
          },
          (PREVIOUS, ui_handler::Event::Press) => {
@@ -1029,9 +1042,24 @@ impl Plugin for SpotifyNowPlaying {
             }
          },
          (PLAY_PAUSE, ui_handler::Event::Press) => {
-            let playing = STATE.with_borrow(|state| {
-               state.player.as_ref().is_some_and(|player| player.is_playing)
+            let playing = STATE.with_borrow_mut(|state| {
+               let playing = state.player.as_ref().is_some_and(|player| player.is_playing);
+               let at = state
+                  .track
+                  .as_ref()
+                  .and_then(|track| elapsed(track, state.player.as_ref()))
+                  .map(|(at, _)| at);
+               if let Some(player) = &mut state.player {
+                  player.is_playing = !playing;
+                  if let Some(at) = at {
+                     player.position = Some(at);
+                     player.observed_at = now();
+                  }
+               }
+               state.paused_since = if playing { Some(now()) } else { None };
+               playing
             });
+            redraw();
             if playing {
                control(spotify::pause()).await;
             } else {
@@ -1040,16 +1068,21 @@ impl Plugin for SpotifyNowPlaying {
          },
          (NEXT, ui_handler::Event::Press) => control(spotify::next()).await,
          (REPEAT, ui_handler::Event::Press) => {
-            let next = STATE.with_borrow(|state| {
-               state.player.as_ref().map_or(
+            let next = STATE.with_borrow_mut(|state| {
+               let next = state.player.as_ref().map_or(
                   spotify::RepeatState::Context,
                   |player| match player.repeat {
                      spotify::RepeatState::Off => spotify::RepeatState::Context,
                      spotify::RepeatState::Context => spotify::RepeatState::Track,
                      spotify::RepeatState::Track => spotify::RepeatState::Off,
                   },
-               )
+               );
+               if let Some(player) = &mut state.player {
+                  player.repeat = next;
+               }
+               next
             });
+            redraw();
             control(spotify::set_repeat(next)).await;
          },
          (SEEK_SLIDER, ui_handler::Event::Input(value)) => {

@@ -113,6 +113,9 @@ scenario!(shows_cover_and_controls_from_the_player, |app| {
          "Pause",
          "Next",
          "Repeat one",
+         "Seek and volume",
+         "Copy track link",
+         "Open in Spotify",
       ]
    );
 });
@@ -135,6 +138,7 @@ scenario!(podcast_episodes_do_not_get_track_links, |app| {
          "Pause",
          "Next",
          "Repeat one",
+         "Seek and volume",
       ]
    );
 });
