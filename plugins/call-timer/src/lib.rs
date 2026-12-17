@@ -51,11 +51,15 @@ fn format(ms: u64) -> String {
 
 fn drawn(since: u64) -> Panel {
    Panel {
-      image:    None,
-      title:    "In call".to_owned(),
-      subtitle: format(now().saturating_sub(since)),
-      progress: None,
-      buttons:  Vec::new(),
+      image:          None,
+      image_expanded: false,
+      image_tag:      None,
+      menu_tag:       None,
+      title:          "In call".to_owned(),
+      title_tag:      None,
+      subtitle:       format(now().saturating_sub(since)),
+      progress:       None,
+      buttons:        Vec::new(),
    }
 }
 

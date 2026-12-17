@@ -2395,11 +2395,12 @@ impl Guest {
    /// An image the plugin has no grant for is left out, and so is such an
    /// icon, so its button shows its label.
    fn panel_spec(&self, panel: ui::Panel, ids: &[PanelButtonId]) -> PanelSpec {
+      let mut rest = ids.iter().map(|button| button.id);
       let buttons = panel
          .buttons
          .into_iter()
-         .zip(ids)
-         .map(|(button, &PanelButtonId { id, .. })| {
+         .zip(rest.by_ref())
+         .map(|(button, id)| {
             let icon = button
                .icon
                .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)));
@@ -2411,19 +2412,29 @@ impl Guest {
             }
          })
          .collect();
+      let image_id = panel.image_tag.and_then(|_| rest.next());
+      let menu_id = panel.menu_tag.and_then(|_| rest.next());
+      let title_id = panel.title_tag.and_then(|_| rest.next());
+      let progress = panel.progress.map(|progress| {
+         let seek_id = progress.seek_tag.and_then(|_| rest.next());
+         ProgressSpec {
+            value: progress.value.clamp(0.0, 1.0),
+            start: progress.start,
+            end:   progress.end,
+            seek_id,
+         }
+      });
       PanelSpec {
          image: panel
             .image
             .filter(|uri| self.plugin.permissions.image(uri)),
+         image_expanded: panel.image_expanded,
+         image_id,
+         menu_id,
          title: panel.title,
+         title_id,
          subtitle: panel.subtitle,
-         progress: panel.progress.map(|progress| {
-            ProgressSpec {
-               value: progress.value.clamp(0.0, 1.0),
-               start: progress.start,
-               end:   progress.end,
-            }
-         }),
+         progress,
          buttons,
       }
    }
@@ -2436,9 +2447,14 @@ impl Guest {
          return;
       };
       let (id, before) = (user_panel.id, user_panel.buttons.clone());
-      let tags = panel
-         .as_ref()
-         .map_or_default(|panel| panel.buttons.iter().map(|button| button.tag).collect::<Vec<_>>());
+      let tags = panel.as_ref().map_or_default(|panel| {
+         let mut tags: Vec<u32> = panel.buttons.iter().map(|button| button.tag).collect();
+         tags.extend(panel.image_tag);
+         tags.extend(panel.menu_tag);
+         tags.extend(panel.title_tag);
+         tags.extend(panel.progress.as_ref().and_then(|progress| progress.seek_tag));
+         tags
+      });
       let ids = button_ids(&tags, &before, next_id);
       let mut mounts = lock(&MOUNTS);
       for &PanelButtonId { tag, id: button } in &ids {
@@ -3246,6 +3262,11 @@ pub fn pressed(id: u64) {
       Some((plugin, key)) => crate::press(&plugin, &key),
       None => send_mounted(id, None, UiEvent::Press),
    }
+}
+
+/// Sends an input value to the plugin that mounted the control with platform id `id`.
+pub fn input(id: u64, value: String) {
+   send_mounted(id, None, UiEvent::Input(value));
 }
 
 /// The slots `plugin` has a button in.

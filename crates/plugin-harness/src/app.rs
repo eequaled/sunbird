@@ -678,13 +678,14 @@ pub struct PanelProgress {
 
 #[derive(Debug, PartialEq)]
 pub struct Panel {
-   pub title:    String,
-   pub subtitle: String,
+   pub title:          String,
+   pub subtitle:       String,
    /// The picture URL it drew before the title, when it drew one.
-   pub image:    Option<String>,
-   pub progress: Option<PanelProgress>,
+   pub image:          Option<String>,
+   pub image_expanded: bool,
+   pub progress:       Option<PanelProgress>,
    /// Its buttons' labels, in the order it drew them.
-   pub buttons:  Vec<String>,
+   pub buttons:        Vec<String>,
 }
 
 /// A gateway event Discord sends about a message.
@@ -1679,17 +1680,18 @@ impl App {
    pub fn panel(&self) -> Option<Panel> {
       RECORDER.panel().map(|panel| {
          Panel {
-            title:    panel.title,
-            subtitle: panel.subtitle,
-            image:    panel.image,
-            progress: panel.progress.map(|progress| {
+            title:          panel.title,
+            subtitle:       panel.subtitle,
+            image:          panel.image,
+            image_expanded: panel.image_expanded,
+            progress:       panel.progress.map(|progress| {
                PanelProgress {
                   value: progress.value,
                   start: progress.start,
                   end:   progress.end,
                }
             }),
-            buttons:  panel
+            buttons:        panel
                .buttons
                .into_iter()
                .map(|button| button.label)
@@ -1726,6 +1728,52 @@ impl App {
    pub fn press_panel_button(&self, index: usize) {
       let id = RECORDER.panel().expect("a panel is drawn").buttons[index].id;
       phoenix_runtime::wasm_button_pressed(id);
+      self.session.wait().expect("the plugin settles");
+   }
+
+   /// Presses the user panel's image.
+   pub fn press_panel_image(&self) {
+      let id = RECORDER
+         .panel()
+         .expect("a panel is drawn")
+         .image_id
+         .expect("panel has image_id");
+      phoenix_runtime::wasm_button_pressed(id);
+      self.session.wait().expect("the plugin settles");
+   }
+
+   /// Presses the user panel's menu trigger.
+   pub fn press_panel_menu(&self) {
+      let id = RECORDER
+         .panel()
+         .expect("a panel is drawn")
+         .menu_id
+         .expect("panel has menu_id");
+      phoenix_runtime::wasm_button_pressed(id);
+      self.session.wait().expect("the plugin settles");
+   }
+
+   /// Presses the user panel's title.
+   pub fn press_panel_title(&self) {
+      let id = RECORDER
+         .panel()
+         .expect("a panel is drawn")
+         .title_id
+         .expect("panel has title_id");
+      phoenix_runtime::wasm_button_pressed(id);
+      self.session.wait().expect("the plugin settles");
+   }
+
+   /// Seeks the user panel's progress bar to `fraction` (clamped to `0.0..=1.0`).
+   pub fn seek_panel(&self, fraction: f32) {
+      let seek_id = RECORDER
+         .panel()
+         .expect("a panel is drawn")
+         .progress
+         .expect("panel has progress")
+         .seek_id
+         .expect("panel progress has seek_id");
+      phoenix_runtime::wasm_input(seek_id, format!("{:.4}", fraction.clamp(0.0, 1.0)));
       self.session.wait().expect("the plugin settles");
    }
 

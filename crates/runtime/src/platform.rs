@@ -109,9 +109,10 @@ pub struct MenuEntry {
 /// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
 #[derive(Clone, Debug)]
 pub struct ProgressSpec {
-   pub value: f32,
-   pub start: String,
-   pub end:   String,
+   pub value:   f32,
+   pub start:   String,
+   pub end:     String,
+   pub seek_id: Option<u64>,
 }
 
 /// A button on a wasm plugin's user panel. A press reaches
@@ -128,11 +129,15 @@ pub struct PanelButtonSpec {
 #[derive(Clone, Debug)]
 pub struct PanelSpec {
    /// Drawn square before the title and subtitle.
-   pub image:    Option<String>,
-   pub title:    String,
-   pub subtitle: String,
-   pub progress: Option<ProgressSpec>,
-   pub buttons:  Vec<PanelButtonSpec>,
+   pub image:          Option<String>,
+   pub image_expanded: bool,
+   pub image_id:       Option<u64>,
+   pub menu_id:        Option<u64>,
+   pub title:          String,
+   pub title_id:       Option<u64>,
+   pub subtitle:       String,
+   pub progress:       Option<ProgressSpec>,
+   pub buttons:        Vec<PanelButtonSpec>,
 }
 
 /// How playback repeats, as a player reports it.

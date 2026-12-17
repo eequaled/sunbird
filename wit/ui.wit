@@ -391,6 +391,7 @@ interface ui {
       value: f32,
       start: string,
       end: string,
+      seek-tag: option<u32>,
    }
 
    /// A button spread across a user panel, drawn as its icon, else its label. Its tag gets
@@ -409,7 +410,11 @@ interface ui {
       /// A URL drawn as a small square before the title and subtitle, like a song's cover art.
       /// One the plugin has no grant for is left out.
       image: option<string>,
+      image-expanded: bool,
+      image-tag: option<u32>,
+      menu-tag: option<u32>,
       title: string,
+      title-tag: option<u32>,
       subtitle: string,
       progress: option<panel-progress>,
       buttons: list<panel-button>,

@@ -774,6 +774,11 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+/// Sends an input value to the wasm control the platform holds as `id`.
+pub fn wasm_input(id: u64, value: String) {
+   wasm::imports::input(id, value);
+}
+
 /// The mount slots wasm plugin `plugin` has a button in.
 #[must_use]
 pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
