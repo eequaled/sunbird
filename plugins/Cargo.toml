@@ -64,6 +64,7 @@ members  = [
   "silent-message-toggle",
   "silent-typing",
   "spoiler-mode",
+  "spotify-share-commands",
   "spotify-tweaks",
   "stream-codec-selector",
   "taptap",

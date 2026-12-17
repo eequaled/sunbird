@@ -383,6 +383,13 @@ pub enum Change {
    /// The rest of the session arrives, with the presences of the friends
    /// [`User::befriend`] made.
    Presences,
+   /// Like [`Change::SignedIn`], but READY's sessions hold `activities`,
+   /// as JSON (an array of activity objects), in this device's session.
+   SessionsInReady { activities: &'static str },
+   /// The account's sessions are replaced, this device's session holding
+   /// `activities`, as JSON as above. An empty array is a session with no
+   /// activities, as when playback stops.
+   SessionsReplace { activities: &'static str },
    /// The account's settings change, as [`App::hide_game_activity`] makes
    /// them.
    Settings,
@@ -526,6 +533,9 @@ impl Change {
             streams: false,
          })
       };
+      let session = |activities: &str| {
+         format!(r#"{{"session_id":"{SESSION}","status":"online","activities":{activities}}}"#)
+      };
       let (event, data) = match self {
          Self::SignedIn => {
             let ready = Ready {
@@ -592,6 +602,18 @@ impl Change {
          Self::Blocked { user } => ("RELATIONSHIP_ADD", relationship(user, 2, false)),
          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
          Self::Forgiven { user } => ("RELATIONSHIP_REMOVE", relationship(user, 0, false)),
+         Self::SessionsInReady { activities } => {
+            (
+               "READY",
+               Ok(format!(
+                  r#"{{"user":{{"id":"{ACCOUNT}"}},"session_id":"{SESSION}","sessions":[{}]}}"#,
+                  session(activities)
+               )),
+            )
+         },
+         Self::SessionsReplace { activities } => {
+            ("SESSIONS_REPLACE", Ok(format!("[{}]", session(activities))))
+         },
          Self::Presences => {
             let friends = RECORDER
                .discord(|discord| discord.online_friends())
@@ -1550,6 +1572,21 @@ impl App {
             .expect("the plugin settles"),
          "the Discord build has no event for {change:?}"
       );
+   }
+
+   /// Delivers `change` when the running build has its event registered,
+   /// and reports whether it was delivered. A scenario can return early
+   /// when a pinned build does not register an optional event.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   #[must_use]
+   pub fn try_change(&self, change: Change) -> bool {
+      self
+         .session
+         .receive(&change.frame())
+         .expect("the plugin settles")
    }
 
    /// Has `caller` start a call in `dm` that rings the account, and tells
