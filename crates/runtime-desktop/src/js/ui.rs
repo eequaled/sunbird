@@ -2856,6 +2856,7 @@ fn read_panel<'js>(
             value,
             start: progress.get::<_, Option<String>>("start")?.unwrap_or_default(),
             end: progress.get::<_, Option<String>>("end")?.unwrap_or_default(),
+            seek_id: None,
          })
       },
       None => None,
@@ -2897,7 +2898,11 @@ fn show_panel<'js>(registry: &Desktop<'js>, plugin: &str, id: u64, spec: PanelSp
    crate::user_panel::set(crate::user_panel::Panel {
       id,
       image: spec.image,
+      image_expanded: false,
+      image_id: None,
+      menu_id: None,
       title: spec.title,
+      title_id: None,
       subtitle: spec.subtitle,
       progress: spec.progress,
       buttons,

@@ -1133,13 +1133,18 @@ impl Platform for Desktop {
       user_panel::set(user_panel::Panel {
          id,
          image: panel.image.clone(),
+         image_expanded: panel.image_expanded,
+         image_id: panel.image_id,
+         menu_id: panel.menu_id,
          title: panel.title.clone(),
+         title_id: panel.title_id,
          subtitle: panel.subtitle.clone(),
          progress: panel.progress.as_ref().map(|progress| {
             user_panel::Progress {
-               value: progress.value,
-               start: progress.start.clone(),
-               end:   progress.end.clone(),
+               value:   progress.value,
+               start:   progress.start.clone(),
+               end:     progress.end.clone(),
+               seek_id: progress.seek_id,
             }
          }),
          buttons: panel

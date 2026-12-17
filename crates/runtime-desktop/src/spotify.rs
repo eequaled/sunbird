@@ -134,11 +134,22 @@ fn active_user() -> Option<u64> {
    }
 }
 
+fn discord_get(path: &str) -> Result<phoenix_runtime::fetch::Response, SpotifyError> {
+   let attempt = || crate::discord::send("GET", path, Vec::new(), Vec::new());
+   let sent = match attempt() {
+      Ok(sent) if !(500..600).contains(&sent.status) => Ok(sent),
+      _ => {
+         std::thread::sleep(Duration::from_millis(100));
+         attempt()
+      },
+   };
+   sent.map_err(|_| SpotifyError::Failed)
+}
+
 /// Discord gives the Spotify connection id as part of the current user's
 /// connections list; its access-token route needs both the service and id.
 fn spotify_connection_id() -> Result<String, SpotifyError> {
-   let sent = crate::discord::send("GET", "/users/@me/connections", Vec::new(), Vec::new())
-      .map_err(|_| SpotifyError::Failed)?;
+   let sent = discord_get("/users/@me/connections")?;
    if sent.status == 404 {
       return Err(SpotifyError::Unavailable);
    }
@@ -204,8 +215,7 @@ fn access_token() -> Result<String, SpotifyError> {
       "/users/@me/connections/spotify/{}/access-token",
       phoenix_runtime::console::url_encoded(&connection_id),
    );
-   let sent = crate::discord::send("GET", &path, Vec::new(), Vec::new())
-      .map_err(|_| SpotifyError::Failed)?;
+   let sent = discord_get(&path)?;
    if sent.status == 404 {
       clear_device();
       return Err(SpotifyError::Unavailable);
@@ -247,31 +257,100 @@ fn forget_token(value: &str) {
    }
 }
 
+/// Spotify's own error wording for a refused answer, when it gave one. Only
+/// the message text is read, never a credential, and it is capped so a long
+/// answer cannot flood the log.
+fn spotify_message(body: &[u8]) -> String {
+   let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+      return String::new();
+   };
+   let message = value
+      .get("error")
+      .and_then(|error| error.get("message"))
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or_default();
+   message.chars().take(160).collect()
+}
+
+/// The request path with no query, so a log line never carries a device id.
+fn route_path(route: &str) -> &str {
+   route.split('?').next().unwrap_or(route)
+}
+
+fn retry_after(sent: &Response) -> Duration {
+   sent
+      .headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+      .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+      .map_or_else(
+         || Duration::from_millis(250),
+         |secs| Duration::from_secs(secs.min(2)),
+      )
+}
+
 /// Sends one player request with the account's credential. A 401 means the
 /// cached credential died early, so it is dropped and the request retried
-/// once with a fresh one.
+/// once with a fresh one. Transient platform errors and 429 rate limits are
+/// also retried once.
 fn request(method: &str, route: &str) -> Result<Response, SpotifyError> {
    let sent = |token: &str| {
-      crate::fetch::send(&Request {
-         url:              format!("{PLAYER}{route}"),
-         method:           method.to_owned(),
-         headers:          vec![(
-            "Authorization".to_owned(),
-            format!("Bearer {token}"),
-         )],
-         body:             None,
-         follow_redirects: false,
+      let attempt = || {
+         crate::fetch::send(&Request {
+            url:              format!("{PLAYER}{route}"),
+            method:           method.to_owned(),
+            headers:          vec![(
+               "Authorization".to_owned(),
+               format!("Bearer {token}"),
+            )],
+            body:             None,
+            follow_redirects: false,
+         })
+      };
+      match attempt() {
+         Err(phoenix_runtime::fetch::FetchError::Platform { .. }) => {
+            std::thread::sleep(Duration::from_millis(150));
+            attempt()
+         },
+         other => other,
+      }
+      .map_err(|error| {
+         // The fetch error's URL is left out: it names the device, and the
+         // platform message alone says why no answer came back.
+         let why = match &error {
+            phoenix_runtime::fetch::FetchError::Platform { message, .. } => message.clone(),
+            phoenix_runtime::fetch::FetchError::Status { status, .. } => {
+               format!("HTTP {status}")
+            },
+            phoenix_runtime::fetch::FetchError::TooLarge { .. } => "answer too large".to_owned(),
+            phoenix_runtime::fetch::FetchError::NotHttp { .. } => "not an HTTP URL".to_owned(),
+            phoenix_runtime::fetch::FetchError::NotStarted { .. } => "phoenix has not started".to_owned(),
+            phoenix_runtime::fetch::FetchError::Redirected { .. } => "redirected".to_owned(),
+            phoenix_runtime::fetch::FetchError::Backend(_) => "platform fetch failed".to_owned(),
+         };
+         log::warn!(
+            "spotify: {method} {} never answered: {why}",
+            route_path(route)
+         );
+         SpotifyError::Failed
       })
-      .map_err(|_| SpotifyError::Failed)
    };
    let token = access_token()?;
-   let first = sent(&token)?;
+   let mut first = sent(&token)?;
+   if first.status == 429 {
+      std::thread::sleep(retry_after(&first));
+      first = sent(&token)?;
+   }
    if first.status != 401 {
       return Ok(first);
    }
    forget_token(&token);
    let token = access_token()?;
-   let second = sent(&token)?;
+   let mut second = sent(&token)?;
+   if second.status == 429 {
+      std::thread::sleep(retry_after(&second));
+      second = sent(&token)?;
+   }
    if second.status == 401 {
       forget_token(&token);
       return Err(SpotifyError::Failed);
@@ -319,10 +398,26 @@ fn refused(sent: &Response) -> SpotifyError {
 /// Runs one control and answers whether Spotify took it. 202 is a skip
 /// Spotify has taken, as the web client's own controls learned.
 fn control(method: &str, route: &str) -> Result<(), SpotifyError> {
-   let sent = request(method, &routed(route))?;
+   let routed_path = routed(route);
+   let mut sent = request(method, &routed_path)?;
+   if sent.status == 404 && routed_path != route {
+      clear_device();
+      sent = request(method, route)?;
+   }
    if (200..300).contains(&sent.status) {
       Ok(())
    } else {
+      let why = spotify_message(&sent.body);
+      log::warn!(
+         "spotify: {method} {} refused with HTTP {}{}",
+         route_path(route),
+         sent.status,
+         if why.is_empty() {
+            String::new()
+         } else {
+            format!(": {why}")
+         },
+      );
       Err(refused(&sent))
    }
 }
@@ -385,14 +480,7 @@ struct PlayerArtist {
 /// means the device has nothing loaded.
 pub fn player_state() -> Result<SpotifyState, SpotifyError> {
    let account = active_user();
-   *DEVICE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-   let sent = match request("GET", "") {
-      Ok(sent) => sent,
-      Err(error) => {
-         *DEVICE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-         return Err(error);
-      },
-   };
+   let sent = request("GET", "")?;
    if sent.status == 204 {
       *DEVICE.lock().unwrap_or_else(PoisonError::into_inner) = None;
       return Err(SpotifyError::NoDevice);

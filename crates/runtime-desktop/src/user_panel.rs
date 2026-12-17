@@ -77,20 +77,25 @@ pub struct Button {
 
 /// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
 pub struct Progress {
-   pub value: f32,
-   pub start: String,
-   pub end:   String,
+   pub value:   f32,
+   pub start:   String,
+   pub end:     String,
+   pub seek_id: Option<u64>,
 }
 
 /// A plugin panel as the render draws it.
 pub struct Panel {
-   pub id:       u64,
+   pub id:             u64,
    /// A URL drawn square before the title and subtitle, as tall as both.
-   pub image:    Option<String>,
-   pub title:    String,
-   pub subtitle: String,
-   pub progress: Option<Progress>,
-   pub buttons:  Vec<Button>,
+   pub image:          Option<String>,
+   pub image_expanded: bool,
+   pub image_id:       Option<u64>,
+   pub menu_id:        Option<u64>,
+   pub title:          String,
+   pub title_id:       Option<u64>,
+   pub subtitle:       String,
+   pub progress:       Option<Progress>,
+   pub buttons:        Vec<Button>,
 }
 
 static PANELS: Mutex<Vec<Panel>> = Mutex::new(Vec::new());
@@ -140,8 +145,8 @@ const TEXT_PX: f32 = 38.0;
 const TITLE_LINE_PX: f32 = 20.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
 const GAP_PX: f32 = 6.0;
-const PROGRESS_PX: f32 = 24.0;
-const BAR_PX: f32 = 4.0;
+const PROGRESS_PX: f32 = 26.0;
+const BAR_PX: f32 = 6.0;
 const BUTTONS_PX: f32 = 28.0;
 /// The image is as tall as the title and subtitle, with a little room and
 /// rounding.
@@ -151,15 +156,30 @@ const IMAGE_RADIUS_PX: f32 = 4.0;
 /// in the floating user area.
 const CARD_GAP_PX: f32 = 8.0;
 const CARD_RADIUS_PX: f32 = 8.0;
+const EXPANDED_IMAGE_PX: f32 = 200.0;
+
+/// `gpui::MouseDownEvent` button offset and values.
+const BUTTON: usize = 0x10;
+const LEFT: u8 = 2;
+const RIGHT: u8 = 3;
+
+static SEEK_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEEK_STEPS: [u8; 25] = [
+   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+];
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
-   let extra =
-      |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
-   let mut px = extra(&panel.subtitle).mul_add(
-      SUBTITLE_LINE_PX,
-      extra(&panel.title).mul_add(TITLE_LINE_PX, FRAME_PX + TEXT_PX),
-   );
+   let mut px = if panel.image_expanded && panel.image.is_some() {
+      FRAME_PX + EXPANDED_IMAGE_PX
+   } else {
+      let extra =
+         |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
+      extra(&panel.subtitle).mul_add(
+         SUBTITLE_LINE_PX,
+         extra(&panel.title).mul_add(TITLE_LINE_PX, FRAME_PX + TEXT_PX),
+      )
+   };
    if panel.progress.is_some() {
       px += GAP_PX + PROGRESS_PX;
    }
@@ -436,8 +456,8 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.inset[1], gpui_px(8.0));
+      s.length(s.at.inset[3], gpui_px(8.0));
       s.length(s.at.size[1], gpui_px(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
@@ -475,9 +495,48 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    Some(card)
 }
 
-/// The panel's title over its subtitle, after its image when it has one.
+/// Attaches left-click and/or right-click handlers to `div`.
+fn attach_clicks(div: &mut RawDiv, left_id: Option<u64>, right_id: Option<u64>) {
+   if left_id.is_some() || right_id.is_some() {
+      style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+   }
+   if let Some(id) = left_id {
+      modal::listen_mouse_down(div, id as *mut u8, &LEFT_MOUSE_VTBL);
+   }
+   if let Some(id) = right_id {
+      modal::listen_mouse_down(div, id as *mut u8, &RIGHT_MOUSE_VTBL);
+   }
+}
+
+/// The panel's title over its subtitle, after its image when it has one, or the
+/// expanded cover art when `image_expanded` is true.
 fn heading(panel: &Panel) -> Option<RawDiv> {
-   let text = text_block(&panel.title, &panel.subtitle)?;
+   if panel.image_expanded
+      && let Some(url) = &panel.image
+   {
+      let mut wrap = v_stack(0.0)?;
+      style_div(&mut wrap, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.set(s.at.align_items, ALIGN_CENTER);
+      });
+      if let Some(mut image) = image_any(url, EXPANDED_IMAGE_PX, EXPANDED_IMAGE_PX, 0.0) {
+         let mut frame = raw_div()?;
+         style_div(&mut frame, |s| {
+            s.length(s.at.size[0], gpui_px(EXPANDED_IMAGE_PX));
+            s.length(s.at.size[1], gpui_px(EXPANDED_IMAGE_PX));
+            s.float(s.at.flex_shrink, 0.0);
+            s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+            s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
+         });
+         attach_clicks(&mut frame, panel.image_id, panel.menu_id);
+         push_any(&mut frame, &mut image);
+         wrap = push_div(wrap, frame);
+      }
+      return Some(wrap);
+   }
+
+   let mut text = text_block(&panel.title, &panel.subtitle)?;
+   attach_clicks(&mut text, panel.title_id, panel.menu_id);
    let Some(url) = &panel.image else {
       return Some(text);
    };
@@ -492,6 +551,7 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
          s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
       });
+      attach_clicks(&mut frame, panel.image_id, panel.menu_id);
       push_any(&mut frame, &mut image);
       row = push_div(row, frame);
    }
@@ -529,6 +589,30 @@ fn progress_bar(
       s.solid_background(fill);
    });
    bar = push_div(bar, filled);
+   if let Some(seek_id) = progress.seek_id {
+      SEEK_TARGET.store(seek_id, std::sync::atomic::Ordering::Relaxed);
+      let mut overlay = h_row(0.0, false)?;
+      style_div(&mut overlay, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui_px(0.0));
+         s.length(s.at.inset[1], gpui_px(0.0));
+         s.length(s.at.inset[2], gpui_px(0.0));
+         s.length(s.at.inset[3], gpui_px(0.0));
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.size[1], W_FULL);
+      });
+      for step in &SEEK_STEPS {
+         let mut seg = raw_div()?;
+         style_div(&mut seg, |s| {
+            s.length(s.at.size[0], crate::gpui::fraction(1.0 / 25.0));
+            s.length(s.at.size[1], W_FULL);
+            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         });
+         modal::listen_mouse_down(&mut seg, ptr::from_ref(step).cast_mut(), &SEEK_VTBL);
+         overlay = push_div(overlay, seg);
+      }
+      bar = push_div(bar, overlay);
+   }
    part = push_div(part, bar);
    let mut times = h_row(0.0, true)?;
    style_div(&mut times, |s| s.length(s.at.size[0], W_FULL));
@@ -587,6 +671,36 @@ static MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
+static LEFT_MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     left_mouse_press as *const c_void,
+   call_mut:      left_mouse_press as *const c_void,
+   call:          left_mouse_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+static RIGHT_MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     right_mouse_press as *const c_void,
+   call_mut:      right_mouse_press as *const c_void,
+   call:          right_mouse_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+static SEEK_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     seek_press as *const c_void,
+   call_mut:      seek_press as *const c_void,
+   call:          seek_press as *const c_void,
+   extra:         ptr::null(),
+};
+
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
@@ -605,23 +719,103 @@ unsafe fn mouse_press(
    });
 }
 
-/// Hands button `id`'s press to the one worker that calls into the plugins.
-fn press(id: u64) {
-   static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
-   let worker = WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<u64>();
+unsafe fn left_mouse_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase == modal::PHASE_BUBBLE
+         && modal::hovered(hitbox, window)
+         && unsafe { event.add(BUTTON).read() } == LEFT
+      {
+         press(data as u64);
+      }
+   });
+}
+
+unsafe fn right_mouse_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase == modal::PHASE_BUBBLE
+         && modal::hovered(hitbox, window)
+         && unsafe { event.add(BUTTON).read() } == RIGHT
+      {
+         unsafe { modal::stop_propagation(app) };
+         press(data as u64);
+      }
+   });
+}
+
+unsafe fn seek_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase == modal::PHASE_BUBBLE
+         && modal::hovered(hitbox, window)
+         && unsafe { event.add(BUTTON).read() } == LEFT
+      {
+         let step = unsafe { *data };
+         let seek_id = SEEK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+         if seek_id != 0 {
+            seek(seek_id, step);
+         }
+      }
+   });
+}
+
+enum PanelAction {
+   Press(u64),
+   Seek(u64, u8),
+}
+
+fn worker() -> &'static mpsc::Sender<PanelAction> {
+   static WORKER: OnceLock<mpsc::Sender<PanelAction>> = OnceLock::new();
+   WORKER.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<PanelAction>();
       let _ = std::thread::Builder::new()
          .name("sunbird-user-panel".to_owned())
          .spawn(move || {
-            while let Ok(id) = rx.recv() {
-               if id & phoenix_runtime::wasm::OWNED != 0 {
-                  phoenix_runtime::wasm_button_pressed(id);
-               } else if let Some(engine) = phoenix_runtime::engine() {
-                  js::ui::press_user_panel_button(&engine, id);
+            while let Ok(action) = rx.recv() {
+               match action {
+                  PanelAction::Press(id) => {
+                     if id & phoenix_runtime::wasm::OWNED != 0 {
+                        phoenix_runtime::wasm_button_pressed(id);
+                     } else if let Some(engine) = phoenix_runtime::engine() {
+                        js::ui::press_user_panel_button(&engine, id);
+                     }
+                  }
+                  PanelAction::Seek(seek_id, step) => {
+                     let frac = format!("{:.4}", (f32::from(step) + 0.5) / 25.0);
+                     phoenix_runtime::wasm_input(seek_id, frac);
+                  }
                }
             }
          });
       tx
-   });
-   let _ = worker.send(id);
+   })
+}
+
+/// Hands button `id`'s press to the one worker that calls into the plugins.
+fn press(id: u64) {
+   let _ = worker().send(PanelAction::Press(id));
+}
+
+/// Hands a progress bar seek to the one worker that calls into the plugins.
+fn seek(seek_id: u64, step: u8) {
+   let _ = worker().send(PanelAction::Seek(seek_id, step));
 }
