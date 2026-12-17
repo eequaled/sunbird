@@ -86,7 +86,7 @@ scenario!(opens_a_track_in_the_spotify_app_when_enabled, |app| {
       activities: PLAYING,
    });
 
-   app.press_panel_button(7);
+   app.press_panel_title();
 
    assert_eq!(
       app.opened(),
@@ -113,9 +113,6 @@ scenario!(shows_cover_and_controls_from_the_player, |app| {
          "Pause",
          "Next",
          "Repeat one",
-         "Seek and volume",
-         "Copy track link",
-         "Open in Spotify",
       ]
    );
 });
@@ -138,7 +135,6 @@ scenario!(podcast_episodes_do_not_get_track_links, |app| {
          "Pause",
          "Next",
          "Repeat one",
-         "Seek and volume",
       ]
    );
 });
@@ -210,7 +206,7 @@ scenario!(seek_and_volume_dialog_slides_the_player, |app| {
       activities: PLAYING,
    });
 
-   app.press_panel_button(5);
+   app.press_panel_menu();
    let page = app.page();
    assert_eq!(
       page.footer_buttons(),
@@ -286,4 +282,62 @@ scenario!(repeated_session_updates_keep_one_panel, |app| {
    let panel = app.panel().expect("track stays drawn");
    assert_eq!(panel.title, "A Song");
    assert_eq!(panel.buttons, ["Copy track link", "Open in Spotify"]);
+});
+
+scenario!(clicking_cover_toggles_expanded, |app| {
+   app.spotify(Some(playing()));
+   app.change(Change::SessionsInReady {
+      activities: PLAYING,
+   });
+
+   assert!(!app.panel().expect("track is drawn").image_expanded);
+   app.press_panel_image();
+   assert!(app.panel().expect("track is drawn").image_expanded);
+   app.press_panel_image();
+   assert!(!app.panel().expect("track is drawn").image_expanded);
+});
+
+scenario!(clicking_title_opens_track_in_spotify, |app| {
+   app.spotify(Some(playing()));
+   app.change(Change::SessionsInReady {
+      activities: PLAYING,
+   });
+
+   app.press_panel_title();
+
+   assert_eq!(
+      app.opened(),
+      [format!("https://open.spotify.com/track/{TRACK_ID}")]
+   );
+});
+
+scenario!(direct_panel_seek_seeks_player, |app| {
+   app.spotify(Some(playing()));
+   app.change(Change::SessionsInReady {
+      activities: PLAYING,
+   });
+
+   app.seek_panel(0.5);
+
+   assert_eq!(app.spotify_actions(), ["seek 100000"]);
+});
+
+scenario!(paused_track_persists_when_sessions_replace_drops, |app| {
+   let mut paused = playing();
+   paused.is_playing = false;
+   paused.progress_ms = Some(42_000);
+   app.spotify(Some(paused));
+   app.change(Change::SignedIn);
+   if !app.try_change(Change::SessionsReplace {
+      activities: PLAYING,
+   }) {
+      return;
+   }
+
+   assert!(app.try_change(Change::SessionsReplace { activities: "[]" }));
+   assert!(app.panel().is_some(), "paused track stays visible when presence drops");
+
+   app.spotify(None);
+   assert!(app.try_change(Change::SessionsReplace { activities: "[]" }));
+   assert_eq!(app.panel(), None);
 });

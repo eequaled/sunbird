@@ -93,7 +93,7 @@ struct Options {
 
 const COPY_LINK: u32 = 1;
 const OPEN_LINK: u32 = 2;
-const SEEK_VOLUME: u32 = 3;
+const OPEN_MENU: u32 = 3;
 const SHUFFLE: u32 = 4;
 const PREVIOUS: u32 = 5;
 const PLAY_PAUSE: u32 = 6;
@@ -104,6 +104,8 @@ const DIALOG_OPEN: u32 = 10;
 const SEEK_SLIDER: u32 = 11;
 const VOLUME_SLIDER: u32 = 12;
 const DIALOG_TEXT: u32 = 13;
+const IMAGE_TOGGLE: u32 = 14;
+const SEEK_BAR: u32 = 15;
 
 /// One Spotify activity, as the panel draws it.
 #[derive(Clone, PartialEq, Eq)]
@@ -143,20 +145,23 @@ struct Controls {
 
 #[derive(Default)]
 struct State {
-   hooks:      Vec<Subscription>,
-   panel:      Option<UserPanel>,
-   me:         Option<u64>,
-   track:      Option<Track>,
-   player:     Option<Player>,
+   hooks:         Vec<Subscription>,
+   panel:         Option<UserPanel>,
+   me:            Option<u64>,
+   track:         Option<Track>,
+   player:        Option<Player>,
    /// Cover art fetched for the current track, when the player named none.
-   image:      Option<String>,
-   dialog:     Option<Controls>,
-   last_seek:   u64,
-   last_volume: u64,
+   image:         Option<String>,
+   cover_expanded: bool,
+   paused_since:  Option<u64>,
+   poll_failures: u8,
+   dialog:        Option<Controls>,
+   last_seek:     u64,
+   last_volume:   u64,
    /// Bumped whenever the shown track is replaced, so a redraw loop from an
    /// older track knows its panel is gone even after the player's answers
    /// have folded into the track it enriched.
-   epoch:      u64,
+   epoch:         u64,
 }
 
 thread_local! {
@@ -182,6 +187,26 @@ fn icon(path: &str) -> Option<Icon> {
    )))
 }
 
+/// Repeat icon with a `"1"` badge inside the loop for `RepeatState::Track`.
+fn repeat_one_icon() -> Option<Icon> {
+   Some(Icon::Svg(format!(
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" \
+       fill=\"currentColor\"><path d=\"{REPEAT_PATH}\"/>\
+       <text x=\"12\" y=\"15.5\" text-anchor=\"middle\" font-size=\"9\" \
+       font-weight=\"700\" fill=\"currentColor\">1</text></svg>"
+   )))
+}
+
+/// Truncate `text` to at most `max_chars` characters, appending `"..."` if cut.
+fn truncate(text: &str, max_chars: usize) -> String {
+   if text.chars().count() <= max_chars {
+      return text.to_owned();
+   }
+   let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+   out.push_str("...");
+   out
+}
+
 const SHUFFLE_PATH: &str = "M10.59 9.17L6.12 4.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 \
    1.02 0 1.41l4.46 4.46 1.42-1.4zm4.76-4.32l1.19 1.19L4.7 17.88c-.39.39-1.02.39-1.41 \
    0-.39-.39-1.02-.39-1.41 0L17.96 7.46l1.19 1.19c.31.31.85.09.85-.36V4.5c0-.28-.22-.5-.5-.5h-3.79c-.45 \
@@ -201,8 +226,6 @@ const REPEAT_PATH: &str = "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 
    0-1 .45-1 1v4c0 .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 \
    2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 1-1v-4c0-.55-.45-1-1-1s-1 \
    .45-1 1v3z";
-const TUNE_PATH: &str = "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 \
-   9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z";
 const COPY_PATH: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 \
    2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
 const OPEN_PATH: &str = "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 \
@@ -265,19 +288,27 @@ fn expired(track: &Track, player: Option<&Player>) -> bool {
    }
 }
 
-fn drawn(track: &Track, player: Option<&Player>, image: Option<&str>) -> Panel {
+fn drawn(
+   track: &Track,
+   player: Option<&Player>,
+   image: Option<&str>,
+   cover_expanded: bool,
+) -> Panel {
    let progress = elapsed(track, player).map(|(at, span)| PanelProgress {
-      value: at as f32 / span as f32,
-      start: format(at),
-      end:   format(span),
+      value:    at as f32 / span as f32,
+      start:    format(at),
+      end:      format(span),
+      seek_tag: player.is_some().then_some(SEEK_BAR),
    });
-   let subtitle = track.album.as_ref().map_or_else(
-      || track.artists.clone(),
+   let artists = truncate(&track.artists, 30);
+   let album = track.album.as_deref().map(|album| truncate(album, 30));
+   let subtitle = album.map_or_else(
+      || artists.clone(),
       |album| {
-         if track.artists.is_empty() {
-            album.clone()
+         if artists.is_empty() {
+            album
          } else {
-            format!("{}\n{album}", track.artists)
+            format!("{artists}\n{album}")
          }
       },
    );
@@ -300,21 +331,28 @@ fn drawn(track: &Track, player: Option<&Player>, image: Option<&str>) -> Panel {
          button(PLAY_PAUSE, "Play", PLAY_PATH, false)
       });
       buttons.push(button(NEXT, "Next", NEXT_PATH, false));
-      let (label, active) = match player.repeat {
-         spotify::RepeatState::Off => ("Repeat off", false),
-         spotify::RepeatState::Context => ("Repeat all", true),
-         spotify::RepeatState::Track => ("Repeat one", true),
+      let (label, active, icon_svg) = match player.repeat {
+         spotify::RepeatState::Off => ("Repeat off", false, icon(REPEAT_PATH)),
+         spotify::RepeatState::Context => ("Repeat all", true, icon(REPEAT_PATH)),
+         spotify::RepeatState::Track => ("Repeat one", true, repeat_one_icon()),
       };
-      buttons.push(button(REPEAT, label, REPEAT_PATH, active));
-      buttons.push(button(SEEK_VOLUME, "Seek and volume", TUNE_PATH, false));
-   }
-   if track.link.is_some() {
+      buttons.push(PanelButton {
+         tag: REPEAT,
+         label: label.to_owned(),
+         icon: icon_svg,
+         active,
+      });
+   } else if track.link.is_some() {
       buttons.push(button(COPY_LINK, "Copy track link", COPY_PATH, false));
       buttons.push(button(OPEN_LINK, "Open in Spotify", OPEN_PATH, false));
    }
    Panel {
       image: image.map(ToOwned::to_owned),
-      title: track.title.clone(),
+      image_expanded: cover_expanded,
+      image_tag: image.is_some().then_some(IMAGE_TOGGLE),
+      menu_tag: player.is_some().then_some(OPEN_MENU),
+      title: truncate(&track.title, 28),
+      title_tag: track.link.is_some().then_some(OPEN_LINK),
       subtitle,
       progress,
       buttons,
@@ -429,12 +467,32 @@ fn refused(error: spotify::SpotifyError) -> &'static str {
 /// panel's track: cover art, album, and the transport switches. Returns
 /// whether a player answered, so controls are drawn only for one.
 async fn refresh_player() -> bool {
-   let Ok(state) = spotify::state().await else {
-      STATE.with_borrow_mut(|state| state.player = None);
-      redraw();
-      return false;
+   let state = match spotify::state().await {
+      Ok(state) => state,
+      Err(err) => {
+         let has_player = STATE.with_borrow_mut(|state| {
+            if matches!(err, spotify::SpotifyError::Failed) {
+               state.poll_failures = state.poll_failures.saturating_add(1);
+               if state.poll_failures >= 3 {
+                  state.player = None;
+               }
+            } else {
+               state.poll_failures = 0;
+               state.player = None;
+            }
+            state.player.is_some()
+         });
+         redraw();
+         return has_player;
+      },
    };
    STATE.with_borrow_mut(|held| {
+      held.poll_failures = 0;
+      if state.is_playing {
+         held.paused_since = None;
+      } else {
+         held.paused_since.get_or_insert_with(now);
+      }
       if let Some(track) = &mut held.track {
          if !state.title.is_empty() {
             track.title.clone_from(&state.title);
@@ -487,15 +545,28 @@ async fn refresh_player() -> bool {
    true
 }
 
+const PAUSE_HIDE_MS: u64 = 300_000;
+
+fn pause_timed_out(paused_since: Option<u64>) -> bool {
+   paused_since.is_some_and(|since| now().saturating_sub(since) >= PAUSE_HIDE_MS)
+}
+
 /// The panel as it should draw now, for the track it is showing.
 fn redraw() {
    STATE.with_borrow(|state| {
-      if let (Some(panel), Some(track)) = (&state.panel, &state.track) {
-         panel.update(Some(&drawn(
-            track,
-            state.player.as_ref(),
-            state.image.as_deref(),
-         )));
+      if let Some(panel) = &state.panel {
+         if let Some(track) = &state.track
+            && !pause_timed_out(state.paused_since)
+         {
+            panel.update(Some(&drawn(
+               track,
+               state.player.as_ref(),
+               state.image.as_deref(),
+               state.cover_expanded,
+            )));
+         } else {
+            panel.update(None);
+         }
       }
    });
 }
@@ -549,10 +620,13 @@ fn update_track(track: Option<Track>) -> Option<Track> {
       state.track = track;
       state.player = None;
       state.image = None;
+      state.cover_expanded = false;
+      state.paused_since = None;
+      state.poll_failures = 0;
       state.dialog = None;
       if let Some(panel) = &state.panel {
          if let Some(track) = &state.track {
-            panel.update(Some(&drawn(track, None, None)));
+            panel.update(Some(&drawn(track, None, None, false)));
          } else {
             panel.update(None);
          }
@@ -793,6 +867,9 @@ impl Plugin for SpotifyNowPlaying {
                state.track = None;
                state.player = None;
                state.image = None;
+               state.cover_expanded = false;
+               state.paused_since = None;
+               state.poll_failures = 0;
                state.dialog = None;
                if let Some(panel) = &state.panel {
                   panel.update(None);
@@ -802,7 +879,14 @@ impl Plugin for SpotifyNowPlaying {
          });
          track_from_ready(&json)
       } else if event == "SESSIONS_REPLACE" {
-         track_from_sessions_replace(&json)
+         let next = track_from_sessions_replace(&json);
+         if next.is_none() && STATE.with_borrow(|state| state.track.is_some()) {
+            if refresh_player().await {
+               redraw();
+               return;
+            }
+         }
+         next
       } else {
          return;
       };
@@ -837,10 +921,11 @@ impl Plugin for SpotifyNowPlaying {
             break;
          }
          let has_expired = STATE.with_borrow(|state| {
-            state
-               .track
-               .as_ref()
-               .is_some_and(|track| expired(track, state.player.as_ref()))
+            pause_timed_out(state.paused_since)
+               || state
+                  .track
+                  .as_ref()
+                  .is_some_and(|track| expired(track, state.player.as_ref()))
          });
          if has_expired {
             STATE.with_borrow_mut(|state| {
@@ -849,6 +934,9 @@ impl Plugin for SpotifyNowPlaying {
                   state.track = None;
                   state.player = None;
                   state.image = None;
+                  state.cover_expanded = false;
+                  state.paused_since = None;
+                  state.poll_failures = 0;
                   state.dialog = None;
                   if let Some(panel) = &state.panel {
                      panel.update(None);
@@ -890,10 +978,42 @@ impl Plugin for SpotifyNowPlaying {
                None => toast("Spotify controls are unavailable"),
             }
          },
-         (SEEK_VOLUME, ui_handler::Event::Press) => {
+         (IMAGE_TOGGLE, ui_handler::Event::Press) => {
+            STATE.with_borrow_mut(|state| {
+               state.cover_expanded = !state.cover_expanded;
+            });
+            redraw();
+         },
+         (OPEN_MENU, ui_handler::Event::Press) => {
             if let Err(err) = open_controls().await {
                toast(&format!("no controls here: {}", err.name()));
             }
+         },
+         (SEEK_BAR, ui_handler::Event::Input(value)) => {
+            let Ok(frac) = value.parse::<f64>() else {
+               return;
+            };
+            let span = STATE.with_borrow(|state| {
+               state.track.as_ref().map_or(0, |track| {
+                  elapsed(track, state.player.as_ref()).map_or(0, |(_, span)| span)
+               })
+            });
+            if span == 0 {
+               return;
+            }
+            let ms = (frac.clamp(0.0, 1.0) * span as f64).round() as u64;
+            STATE.with_borrow_mut(|state| {
+               if let Some(player) = &mut state.player {
+                  player.position = Some(ms);
+                  player.observed_at = now();
+               }
+            });
+            redraw();
+            if let Err(error) = spotify::seek(ms).await {
+               toast(refused(error));
+            }
+            refresh_player().await;
+            redraw();
          },
          (SHUFFLE, ui_handler::Event::Press) => {
             let on = STATE.with_borrow(|state| {
