@@ -131,47 +131,39 @@ const ICON_REMS: f32 = 1.25;
 const CURSOR_POINTING_HAND: u8 = 5;
 /// `AlignItems::Center`.
 const ALIGN_CENTER: u8 = 4;
+const JUSTIFY_CENTER: u8 = 4;
 const POSITION_ABSOLUTE: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
 const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
-/// A panel's padding and line, its title over its subtitle, and the gap before
-/// each part after them. Spacers hold this much room, so the parts have fixed
-/// heights.
-const FRAME_PX: f32 = 17.0;
-const TEXT_PX: f32 = 38.0;
+/// A panel's padding and border (`12px` top/bottom + `2px` borders), its title
+/// over its subtitle, and the gap before each part after them.
+const PAD_PX: f32 = 12.0;
+const FRAME_PX: f32 = 26.0;
+const TEXT_PX: f32 = 44.0;
 /// What each line after the first adds to the title and to the subtitle (a
 /// plugin breaks long text with `\n`, which GPUI's text layout honors).
 const TITLE_LINE_PX: f32 = 20.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
-const GAP_PX: f32 = 6.0;
+const GAP_PX: f32 = 8.0;
+const CARD_GAP_PX: f32 = 4.0;
 const PROGRESS_PX: f32 = 26.0;
-const BAR_PX: f32 = 6.0;
+const BAR_PX: f32 = 4.0;
 const BUTTONS_PX: f32 = 28.0;
 /// The image is as tall as the title and subtitle, with a little room and
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
-/// The gap under each card and its rounding, matching Discord's own cards
-/// in the floating user area.
-const CARD_GAP_PX: f32 = 8.0;
 const CARD_RADIUS_PX: f32 = 8.0;
-const EXPANDED_IMAGE_PX: f32 = 200.0;
 
-/// `gpui::MouseDownEvent` button offset and values.
-const BUTTON: usize = 0x10;
-const LEFT: u8 = 2;
-const RIGHT: u8 = 3;
-
-static SEEK_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SEEK_STEPS: [u8; 25] = [
-   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-];
+fn expanded_px() -> f32 {
+   crate::sidebar::last_width().map_or(280.0, |w| (w - PAD_PX * 2.0 - 2.0).clamp(220.0, 390.0))
+}
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
    let mut px = if panel.image_expanded && panel.image.is_some() {
-      FRAME_PX + EXPANDED_IMAGE_PX
+      FRAME_PX + expanded_px()
    } else {
       let extra =
          |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
@@ -188,6 +180,16 @@ fn height(panel: &Panel) -> f32 {
    }
    px
 }
+
+/// `gpui::MouseDownEvent` button offset and values.
+const BUTTON: usize = 0x10;
+const LEFT: u8 = 2;
+const RIGHT: u8 = 3;
+
+static SEEK_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEEK_STEPS: [u8; 25] = [
+   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+];
 
 /// Hooks the user panel render from [`crate::prepare`], after the composer
 /// buttons hooked `Div::id`.
@@ -449,19 +451,21 @@ fn spacer(px: f32) -> Option<RawDiv> {
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
+   let track = line;
    let icon = mana_theme::color_to_hsla(palette.icon, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
+   let accent_bg = mana_theme::color_to_hsla(palette.accent, Some(0.18));
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[1], gpui_px(8.0));
-      s.length(s.at.inset[3], gpui_px(8.0));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
       s.length(s.at.size[1], gpui_px(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, gpui_px(8.0));
+      s.lengths(&s.at.padding, gpui_px(PAD_PX));
       if floating() {
          s.solid_background(mana_theme::color_to_hsla(
             mana_theme::gradient_tinted(palette.bg_surface),
@@ -476,17 +480,19 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    });
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
-      card = push_div(card, progress_bar(progress, line, accent, muted)?);
+      card = push_div(card, progress_bar(progress, track, accent, muted)?);
    }
    if !panel.buttons.is_empty() {
-      let mut row = h_row(0.0, true)?;
+      let mut row = h_row(4.0, false)?;
       style_div(&mut row, |s| {
          s.length(s.at.size[0], W_FULL);
          s.set(s.at.align_items, ALIGN_CENTER);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
       });
       for button in &panel.buttons {
          let color = if button.active { accent } else { icon };
-         if let Some(cell) = button_cell(button, color) {
+         let bg = button.active.then_some(accent_bg);
+         if let Some(cell) = button_cell(button, color, bg) {
             row = push_div(row, cell);
          }
       }
@@ -514,16 +520,17 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    if panel.image_expanded
       && let Some(url) = &panel.image
    {
+      let size = expanded_px();
       let mut wrap = v_stack(0.0)?;
       style_div(&mut wrap, |s| {
          s.length(s.at.size[0], W_FULL);
          s.set(s.at.align_items, ALIGN_CENTER);
       });
-      if let Some(mut image) = image_any(url, EXPANDED_IMAGE_PX, EXPANDED_IMAGE_PX, 0.0) {
+      if let Some(mut image) = image_any(url, size, size, 0.0) {
          let mut frame = raw_div()?;
          style_div(&mut frame, |s| {
-            s.length(s.at.size[0], gpui_px(EXPANDED_IMAGE_PX));
-            s.length(s.at.size[1], gpui_px(EXPANDED_IMAGE_PX));
+            s.length(s.at.size[0], gpui_px(size));
+            s.length(s.at.size[1], gpui_px(size));
             s.float(s.at.flex_shrink, 0.0);
             s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
             s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
@@ -571,6 +578,12 @@ fn progress_bar(
       s.length(s.at.size[0], W_FULL);
       s.length(s.at.size[1], gpui_px(PROGRESS_PX));
    });
+   let mut bar_hit = raw_div()?;
+   style_div(&mut bar_hit, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.size[1], gpui_px(10.0));
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+   });
    let mut bar = raw_div()?;
    style_div(&mut bar, |s| {
       s.length(s.at.size[0], W_FULL);
@@ -589,6 +602,7 @@ fn progress_bar(
       s.solid_background(fill);
    });
    bar = push_div(bar, filled);
+   bar_hit = push_div(bar_hit, bar);
    if let Some(seek_id) = progress.seek_id {
       SEEK_TARGET.store(seek_id, std::sync::atomic::Ordering::Relaxed);
       let mut overlay = h_row(0.0, false)?;
@@ -611,9 +625,9 @@ fn progress_bar(
          modal::listen_mouse_down(&mut seg, ptr::from_ref(step).cast_mut(), &SEEK_VTBL);
          overlay = push_div(overlay, seg);
       }
-      bar = push_div(bar, overlay);
+      bar_hit = push_div(bar_hit, overlay);
    }
-   part = push_div(part, bar);
+   part = push_div(part, bar_hit);
    let mut times = h_row(0.0, true)?;
    style_div(&mut times, |s| s.length(s.at.size[0], W_FULL));
    for text in [&progress.start, &progress.end] {
@@ -632,11 +646,15 @@ fn progress_bar(
 
 /// A button drawn like the chat bar's: its icon in Discord's interactive icon
 /// color, or its label in that color without one.
-fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
+fn button_cell(button: &Button, color: [f32; 4], bg: Option<[f32; 4]>) -> Option<RawDiv> {
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, gpui_px(4.0));
+      s.lengths(&s.at.padding, gpui_px(6.0));
+      s.lengths(&s.at.corner_radii, gpui_px(6.0));
+      if let Some(bg) = bg {
+         s.solid_background(bg);
+      }
    });
    if let Some(mut icon) = button
       .icon

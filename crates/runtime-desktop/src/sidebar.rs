@@ -47,6 +47,7 @@ static COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// What the last publish added past the sidebar for the folder column, as
 /// `f32` bits.
 static PUBLISHED_EXTRA: AtomicU32 = AtomicU32::new(0);
+static LAST_WIDTH: AtomicU32 = AtomicU32::new(0);
 static WIDTH: OnceLock<WidthFn> = OnceLock::new();
 static COLUMN: OnceLock<WidthFn> = OnceLock::new();
 static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
@@ -210,6 +211,12 @@ pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
+/// The most recent uncollapsed sidebar width in logical pixels, when known.
+pub fn last_width() -> Option<f32> {
+   let bits = LAST_WIDTH.load(Ordering::Acquire);
+   (bits != 0).then(|| f32::from_bits(bits))
+}
+
 unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32 {
    let rail = RAIL.get().map(|rail| {
       // SAFETY: the rail width reads only Discord's density setting.
@@ -223,6 +230,9 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
          unsafe { width(root, cx) }
       },
    };
+   if !COLLAPSED.load(Ordering::Acquire) && width > 0.0 {
+      LAST_WIDTH.store(width.to_bits(), Ordering::Release);
+   }
    if !PUBLISHING.get() {
       return width;
    }
