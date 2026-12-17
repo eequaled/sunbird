@@ -276,6 +276,12 @@ impl Plugin for SpotifyShareCommands {
       });
    }
 
+   async fn account_switched(_user: u64) {
+      // A switch sends no READY, so what is playing belongs to the account
+      // that left until a session event names the new one's.
+      STATE.with_borrow_mut(|state| state.current = None);
+   }
+
    async fn command_with(tag: u32, arguments: Vec<Argument>, _place: Place) -> Outcome {
       let kind = match tag {
          TRACK => "track",
