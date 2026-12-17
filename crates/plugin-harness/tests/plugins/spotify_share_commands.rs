@@ -50,16 +50,25 @@ const BARE: &str = r#"[
     "sync_id":"abcdefghijklmnopqrstuv"}
 ]"#;
 
+/// Delivers `activities` as what READY's sessions hold, which every build
+/// registers.
+fn playing(app: &App, activities: &'static str) {
+   app.change(Change::SessionsInReady { activities });
+}
+
 /// Replaces the sessions with `activities` playing, or says this build
-/// has no `SESSIONS_REPLACE` event and the scenario stops there.
+/// has no `SESSIONS_REPLACE` event and the scenario stops there. A handler
+/// that refuses the payload panics through [`App::change`] instead.
 fn replaced(app: &App, activities: &'static str) -> bool {
-   app.try_change(Change::SessionsReplace { activities })
+   if !app.has_event("SESSIONS_REPLACE") {
+      return false;
+   }
+   app.change(Change::SessionsReplace { activities });
+   true
 }
 
 scenario!(shares_the_track_album_and_artist, |app| {
-   if !replaced(app, PLAYING) {
-      return;
-   }
+   playing(app, PLAYING);
 
    assert_eq!(
       app.command("track", ""),
@@ -76,26 +85,13 @@ scenario!(shares_the_track_album_and_artist, |app| {
 });
 
 scenario!(sends_the_message_ahead_of_the_link, |app| {
-   if !replaced(app, PLAYING) {
-      return;
-   }
+   playing(app, PLAYING);
 
    assert_eq!(
       app.command("track", "now playing:"),
       CommandOutcome::Send(format!(
          "now playing: https://open.spotify.com/track/{TRACK_ID}"
       ))
-   );
-});
-
-scenario!(shares_what_ready_carries, |app| {
-   app.change(Change::SessionsInReady {
-      activities: PLAYING,
-   });
-
-   assert_eq!(
-      app.command("album", ""),
-      CommandOutcome::Send(format!("https://open.spotify.com/album/{ALBUM_ID}"))
    );
 });
 
@@ -108,6 +104,10 @@ scenario!(forgets_the_track_when_the_sessions_no_longer_play, |app| {
    if !replaced(app, PLAYING) {
       return;
    }
+   assert_eq!(
+      app.command("track", ""),
+      CommandOutcome::Send(format!("https://open.spotify.com/track/{TRACK_ID}"))
+   );
    assert!(replaced(app, STOPPED));
 
    assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
@@ -115,18 +115,14 @@ scenario!(forgets_the_track_when_the_sessions_no_longer_play, |app| {
 });
 
 scenario!(says_nothing_is_playing_for_an_expired_snapshot, |app| {
-   if !replaced(app, EXPIRED) {
-      return;
-   }
+   playing(app, EXPIRED);
 
    assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
    assert_eq!(app.toasts(), ["You're not listening to any music."]);
 });
 
 scenario!(fails_to_find_a_local_track_on_spotify, |app| {
-   if !replaced(app, LOCAL) {
-      return;
-   }
+   playing(app, LOCAL);
 
    assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
    assert_eq!(app.command("album", ""), CommandOutcome::Nothing);
@@ -137,18 +133,14 @@ scenario!(fails_to_find_a_local_track_on_spotify, |app| {
 });
 
 scenario!(refuses_a_sync_id_that_is_no_spotify_id, |app| {
-   if !replaced(app, BAD_ID) {
-      return;
-   }
+   playing(app, BAD_ID);
 
    assert_eq!(app.command("track", ""), CommandOutcome::Nothing);
    assert_eq!(app.toasts(), ["Failed to find the track on spotify."]);
 });
 
 scenario!(says_when_the_album_or_artist_is_missing, |app| {
-   if !replaced(app, BARE) {
-      return;
-   }
+   playing(app, BARE);
 
    assert_eq!(
       app.command("track", ""),

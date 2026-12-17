@@ -1574,19 +1574,14 @@ impl App {
       );
    }
 
-   /// Delivers `change` when the running build has its event registered,
-   /// and reports whether it was delivered. A scenario can return early
-   /// when a pinned build does not register an optional event.
+   /// Whether the running build has gateway event `name` registered.
    ///
-   /// # Panics
-   ///
-   /// When the plugin is still running ten seconds later.
+   /// A scenario can return early when a pinned build lacks an optional
+   /// event, then deliver it with [`App::change`] so a handler that refused
+   /// the payload is not mistaken for a missing event.
    #[must_use]
-   pub fn try_change(&self, change: Change) -> bool {
-      self
-         .session
-         .receive(&change.frame())
-         .expect("the plugin settles")
+   pub fn has_event(&self, name: &str) -> bool {
+      self.session.has_event(name)
    }
 
    /// Has `caller` start a call in `dm` that rings the account, and tells

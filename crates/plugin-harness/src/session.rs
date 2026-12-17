@@ -116,6 +116,7 @@ impl Paths {
 pub struct Session {
    name:    String,
    files:   PathBuf,
+   events:  BTreeSet<String>,
    receive: Receive,
    taken:   Taken,
 }
@@ -132,6 +133,11 @@ impl Session {
          })
       };
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
+      let events = names
+         .lines()
+         .filter(|name| !name.is_empty())
+         .map(str::to_owned)
+         .collect();
       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
       let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
@@ -161,6 +167,7 @@ impl Session {
       let session = Self {
          name: name.to_owned(),
          files,
+         events,
          receive,
          taken,
       };
@@ -173,6 +180,12 @@ impl Session {
    #[must_use]
    pub fn name(&self) -> &str {
       &self.name
+   }
+
+   /// Whether the Discord build has gateway event `name` registered.
+   #[must_use]
+   pub fn has_event(&self, name: &str) -> bool {
+      self.events.contains(name)
    }
 
    /// Waits until the plugin has run as far as it can without new input.
