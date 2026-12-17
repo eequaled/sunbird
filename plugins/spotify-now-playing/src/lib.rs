@@ -76,19 +76,19 @@ struct Options {
    #[setting(
       key = "restart-on-previous",
       title = "Previous restarts the track",
-      description = "Pressing Previous goes back to the start of the track instead \
-                     of skipping, while more than three seconds have played",
+      description = "Pressing Previous goes back to the start of the track instead of skipping, \
+                     while more than three seconds have played",
       default = true
    )]
    restart_on_previous: bool,
    #[setting(
       key = "spotify-uris",
       title = "Open with spotify: links",
-      description = "Open tracks with a spotify: link for the desktop app instead \
-                     of an open.spotify.com page",
+      description = "Open tracks with a spotify: link for the desktop app instead of an \
+                     open.spotify.com page",
       default = false
    )]
-   spotify_uris: bool,
+   spotify_uris:        bool,
 }
 
 const COPY_LINK: u32 = 1;
@@ -106,6 +106,9 @@ const VOLUME_SLIDER: u32 = 12;
 const DIALOG_TEXT: u32 = 13;
 const IMAGE_TOGGLE: u32 = 14;
 const SEEK_BAR: u32 = 15;
+const ACTION_BITS: u32 = 8;
+const ACTION_MASK: u32 = (1 << ACTION_BITS) - 1;
+const UI_GENERATION_MASK: u64 = (1 << (u32::BITS - ACTION_BITS)) - 1;
 
 /// One Spotify activity, as the panel draws it.
 #[derive(Clone, PartialEq, Eq)]
@@ -125,13 +128,13 @@ struct Track {
 /// What the host's player last answered, when it answered at all.
 #[derive(Clone)]
 struct Player {
-   is_playing: bool,
-   shuffle:    bool,
-   repeat:     spotify::RepeatState,
-   volume:     Option<u32>,
-   position:   Option<u64>,
-   duration:   Option<u64>,
-   device:     Option<String>,
+   is_playing:  bool,
+   shuffle:     bool,
+   repeat:      spotify::RepeatState,
+   volume:      Option<u32>,
+   position:    Option<u64>,
+   duration:    Option<u64>,
+   device:      Option<String>,
    observed_at: u64,
 }
 
@@ -145,27 +148,86 @@ struct Controls {
 
 #[derive(Default)]
 struct State {
-   hooks:         Vec<Subscription>,
-   panel:         Option<UserPanel>,
-   me:            Option<u64>,
-   track:         Option<Track>,
-   player:        Option<Player>,
+   hooks:          Vec<Subscription>,
+   panel:          Option<UserPanel>,
+   me:             Option<u64>,
+   track:          Option<Track>,
+   player:         Option<Player>,
    /// Cover art fetched for the current track, when the player named none.
-   image:         Option<String>,
+   image:          Option<String>,
    cover_expanded: bool,
-   paused_since:  Option<u64>,
-   poll_failures: u8,
-   dialog:        Option<Controls>,
-   last_seek:     u64,
-   last_volume:   u64,
+   paused_since:   Option<u64>,
+   poll_failures:  u8,
+   dialog:         Option<Controls>,
+   last_seek:      u64,
+   last_volume:    u64,
+   pending_seek:   Option<u64>,
+   pending_volume: Option<u32>,
+   seek_flush:     Option<u64>,
+   volume_flush:   Option<u64>,
+   slider_serial:  u64,
+   dialog_epoch:   u64,
+   dialog_counter: u64,
+   player_request: u64,
    /// Bumped whenever the shown track is replaced, so a redraw loop from an
    /// older track knows its panel is gone even after the player's answers
    /// have folded into the track it enriched.
-   epoch:         u64,
+   epoch:          u64,
+   /// Bumped whenever a rendered action stops belonging to the visible track
+   /// or account, so queued UI events cannot act on its replacement.
+   ui_epoch:       u64,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
+}
+
+fn action_tag(action: u32, ui_epoch: u64) -> u32 {
+   (((ui_epoch & UI_GENERATION_MASK) as u32) << ACTION_BITS) | (action & ACTION_MASK)
+}
+
+fn action_context(tag: u32) -> Option<(u32, u64, u64)> {
+   let user = current_user();
+   STATE.with_borrow(|state| {
+      let generation = (state.ui_epoch & UI_GENERATION_MASK) as u32;
+      ((tag >> ACTION_BITS) == generation && state.me == user).then_some((
+         tag & ACTION_MASK,
+         state.epoch,
+         state.ui_epoch,
+      ))
+   })
+}
+
+fn dialog_action(tag: u32) -> bool {
+   matches!(
+      tag & ACTION_MASK,
+      DIALOG_COPY | DIALOG_OPEN | SEEK_SLIDER | VOLUME_SLIDER
+   )
+}
+
+fn dialog_context(tag: u32) -> Option<(u32, u64, u64)> {
+   let user = current_user();
+   STATE.with_borrow(|state| {
+      let generation = (state.dialog_epoch & UI_GENERATION_MASK) as u32;
+      ((tag >> ACTION_BITS) == generation && state.dialog.is_some() && state.me == user)
+         .then_some((tag & ACTION_MASK, state.epoch, state.ui_epoch))
+   })
+}
+
+fn cancel_sliders(state: &mut State) {
+   state.last_seek = 0;
+   state.last_volume = 0;
+   state.pending_seek = None;
+   state.pending_volume = None;
+   state.seek_flush = None;
+   state.volume_flush = None;
+}
+
+fn action_is_current(expected_epoch: u64, ui_epoch: u64) -> bool {
+   let user = current_user();
+   STATE.with_borrow(|state| {
+      state.epoch == expected_epoch && state.ui_epoch == ui_epoch && state.me == user
+   })
 }
 
 /// `M:SS`, or `H:MM:SS` past an hour.
@@ -191,9 +253,9 @@ fn icon(path: &str) -> Option<Icon> {
 fn repeat_one_icon() -> Option<Icon> {
    Some(Icon::Svg(format!(
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" \
-       fill=\"currentColor\"><path d=\"{REPEAT_PATH}\"/>\
-       <text x=\"12\" y=\"15.5\" text-anchor=\"middle\" font-size=\"9\" \
-       font-weight=\"700\" fill=\"currentColor\">1</text></svg>"
+       fill=\"currentColor\"><path d=\"{REPEAT_PATH}\"/><text x=\"12\" y=\"15.5\" \
+       text-anchor=\"middle\" font-size=\"9\" font-weight=\"700\" \
+       fill=\"currentColor\">1</text></svg>"
    )))
 }
 
@@ -207,31 +269,33 @@ fn truncate(text: &str, max_chars: usize) -> String {
    out
 }
 
-const SHUFFLE_PATH: &str = "M10.59 9.17L6.12 4.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 \
-   1.02 0 1.41l4.46 4.46 1.42-1.4zm4.76-4.32l1.19 1.19L4.7 17.88c-.39.39-1.02.39-1.41 \
-   0-.39-.39-1.02-.39-1.41 0L17.96 7.46l1.19 1.19c.31.31.85.09.85-.36V4.5c0-.28-.22-.5-.5-.5h-3.79c-.45 \
-   0-.67.54-.36.85zm-.52 8.56l-1.41 1.41 3.13 3.13-1.2 1.2c-.31.31-.09.85.36.85h3.79c.28 \
-   0 .5-.22.5-.5v-3.79c0-.45-.54-.67-.85-.35l-1.19 1.19-3.13-3.14z";
-const PREVIOUS_PATH: &str = "M7 6c.55 0 1 .45 1 1v10c0 .55-.45 1-1 1s-1-.45-1-1V7c0-.55.45-1 \
-   1-1zm3.66 6.82l5.77 4.07c.66.47 1.58-.01 1.58-.82V7.93c0-.81-.91-1.28-1.58-.82l-5.77 \
-   4.07c-.57.4-.57 1.24 0 1.64z";
+const SHUFFLE_PATH: &str =
+   "M10.59 9.17L6.12 4.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 1.02 0 1.41l4.46 4.46 \
+    1.42-1.4zm4.76-4.32l1.19 1.19L4.7 17.88c-.39.39-1.02.39-1.41 0-.39-.39-1.02-.39-1.41 0L17.96 \
+    7.46l1.19 1.19c.31.31.85.09.85-.36V4.5c0-.28-.22-.5-.5-.5h-3.79c-.45 0-.67.54-.36.85zm-.52 \
+    8.56l-1.41 1.41 3.13 3.13-1.2 1.2c-.31.31-.09.85.36.85h3.79c.28 0 \
+    .5-.22.5-.5v-3.79c0-.45-.54-.67-.85-.35l-1.19 1.19-3.13-3.14z";
+const PREVIOUS_PATH: &str =
+   "M7 6c.55 0 1 .45 1 1v10c0 .55-.45 1-1 1s-1-.45-1-1V7c0-.55.45-1 1-1zm3.66 6.82l5.77 \
+    4.07c.66.47 1.58-.01 1.58-.82V7.93c0-.81-.91-1.28-1.58-.82l-5.77 4.07c-.57.4-.57 1.24 0 1.64z";
 const PLAY_PATH: &str = "M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18c.62-.39.62-1.29 \
-   0-1.69L9.54 5.98C8.87 5.55 8 6.03 8 6.82z";
+                         0-1.69L9.54 5.98C8.87 5.55 8 6.03 8 6.82z";
 const PAUSE_PATH: &str = "M8 19c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2s-2 .9-2 2v10c0 1.1.9 2 2 \
-   2zm6-12v10c0 1.1.9 2 2 2s2-.9 2-2V7c0-1.1-.9-2-2-2s-2 .9-2 2z";
-const NEXT_PATH: &str = "M7.58 16.89l5.77-4.07c.56-.4.56-1.24 0-1.63L7.58 7.11C6.91 \
-   6.65 6 7.12 6 7.93v8.14c0 .81.91 1.28 1.58.82zM16 7v10c0 .55.45 1 1 1s1-.45 1-1V7c0-.55-.45-1-1-1s-1 \
-   .45-1 1z";
-const REPEAT_PATH: &str = "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 0-.71l-2.79-2.79c-.31-.31-.85-.09-.85.36V5H6c-.55 \
-   0-1 .45-1 1v4c0 .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 \
-   2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 1-1v-4c0-.55-.45-1-1-1s-1 \
-   .45-1 1v3z";
+                          2zm6-12v10c0 1.1.9 2 2 2s2-.9 2-2V7c0-1.1-.9-2-2-2s-2 .9-2 2z";
+const NEXT_PATH: &str = "M7.58 16.89l5.77-4.07c.56-.4.56-1.24 0-1.63L7.58 7.11C6.91 6.65 6 7.12 6 \
+                         7.93v8.14c0 .81.91 1.28 1.58.82zM16 7v10c0 .55.45 1 1 1s1-.45 \
+                         1-1V7c0-.55-.45-1-1-1s-1 .45-1 1z";
+const REPEAT_PATH: &str = "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 \
+                           0-.71l-2.79-2.79c-.31-.31-.85-.09-.85.36V5H6c-.55 0-1 .45-1 1v4c0 \
+                           .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 \
+                           2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 \
+                           1-1v-4c0-.55-.45-1-1-1s-1 .45-1 1v3z";
 const TUNE_PATH: &str = "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 \
-   9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z";
-const COPY_PATH: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 \
-   2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
+                         9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z";
+const COPY_PATH: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 \
+                         2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
 const OPEN_PATH: &str = "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 \
-   2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z";
+                         2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z";
 
 fn button(tag: u32, label: &str, path: &str, active: bool) -> PanelButton {
    PanelButton {
@@ -266,7 +330,9 @@ fn elapsed(track: &Track, player: Option<&Player>) -> Option<(u64, u64)> {
       let span = track.end - track.start;
       Some((now().saturating_sub(track.start).min(span), span))
    } else {
-      let span = player.and_then(|player| player.duration).filter(|span| *span > 0)?;
+      let span = player
+         .and_then(|player| player.duration)
+         .filter(|span| *span > 0)?;
       player.and_then(|player| player.position.map(|at| (at.min(span), span)))
    }
 }
@@ -280,11 +346,16 @@ fn expired(track: &Track, player: Option<&Player>) -> bool {
    }
    match player {
       Some(player) if !player.is_playing => false,
-      Some(player) => match (player.position, player.duration.filter(|duration| *duration > 0)) {
-         (Some(position), Some(duration)) => {
-            position.saturating_add(now().saturating_sub(player.observed_at)) >= duration
-         },
-         _ => false,
+      Some(player) => {
+         match (
+            player.position,
+            player.duration.filter(|duration| *duration > 0),
+         ) {
+            (Some(position), Some(duration)) => {
+               position.saturating_add(now().saturating_sub(player.observed_at)) >= duration
+            },
+            _ => false,
+         }
       },
       None => true,
    }
@@ -295,12 +366,15 @@ fn drawn(
    player: Option<&Player>,
    image: Option<&str>,
    cover_expanded: bool,
+   ui_epoch: u64,
 ) -> Panel {
-   let progress = elapsed(track, player).map(|(at, span)| PanelProgress {
-      value:    at as f32 / span as f32,
-      start:    format(at),
-      end:      format(span),
-      seek_tag: player.is_some().then_some(SEEK_BAR),
+   let progress = elapsed(track, player).map(|(at, span)| {
+      PanelProgress {
+         value:    at as f32 / span as f32,
+         start:    format(at),
+         end:      format(span),
+         seek_tag: player.is_some().then_some(action_tag(SEEK_BAR, ui_epoch)),
+      }
    });
    let artists = truncate(&track.artists, 30);
    let album = track.album.as_deref().map(|album| truncate(album, 30));
@@ -317,7 +391,7 @@ fn drawn(
    let mut buttons = Vec::new();
    if let Some(player) = player {
       buttons.push(button(
-         SHUFFLE,
+         action_tag(SHUFFLE, ui_epoch),
          if player.shuffle {
             "Shuffle on"
          } else {
@@ -326,37 +400,62 @@ fn drawn(
          SHUFFLE_PATH,
          player.shuffle,
       ));
-      buttons.push(button(PREVIOUS, "Previous", PREVIOUS_PATH, false));
+      buttons.push(button(
+         action_tag(PREVIOUS, ui_epoch),
+         "Previous",
+         PREVIOUS_PATH,
+         false,
+      ));
       buttons.push(if player.is_playing {
-         button(PLAY_PAUSE, "Pause", PAUSE_PATH, false)
+         button(action_tag(PLAY_PAUSE, ui_epoch), "Pause", PAUSE_PATH, false)
       } else {
-         button(PLAY_PAUSE, "Play", PLAY_PATH, false)
+         button(action_tag(PLAY_PAUSE, ui_epoch), "Play", PLAY_PATH, false)
       });
-      buttons.push(button(NEXT, "Next", NEXT_PATH, false));
+      buttons.push(button(action_tag(NEXT, ui_epoch), "Next", NEXT_PATH, false));
       let (label, active, icon_svg) = match player.repeat {
          spotify::RepeatState::Off => ("Repeat off", false, icon(REPEAT_PATH)),
          spotify::RepeatState::Context => ("Repeat all", true, icon(REPEAT_PATH)),
          spotify::RepeatState::Track => ("Repeat one", true, repeat_one_icon()),
       };
       buttons.push(PanelButton {
-         tag: REPEAT,
+         tag: action_tag(REPEAT, ui_epoch),
          label: label.to_owned(),
          icon: icon_svg,
          active,
       });
-      buttons.push(button(OPEN_MENU, "Seek and volume", TUNE_PATH, false));
+      buttons.push(button(
+         action_tag(OPEN_MENU, ui_epoch),
+         "Seek and volume",
+         TUNE_PATH,
+         false,
+      ));
    }
    if track.link.is_some() {
-      buttons.push(button(COPY_LINK, "Copy track link", COPY_PATH, false));
-      buttons.push(button(OPEN_LINK, "Open in Spotify", OPEN_PATH, false));
+      buttons.push(button(
+         action_tag(COPY_LINK, ui_epoch),
+         "Copy track link",
+         COPY_PATH,
+         false,
+      ));
+      buttons.push(button(
+         action_tag(OPEN_LINK, ui_epoch),
+         "Open in Spotify",
+         OPEN_PATH,
+         false,
+      ));
    }
    Panel {
       image: image.map(ToOwned::to_owned),
       image_expanded: cover_expanded,
-      image_tag: image.is_some().then_some(IMAGE_TOGGLE),
-      menu_tag: player.is_some().then_some(OPEN_MENU),
+      image_tag: image
+         .is_some()
+         .then_some(action_tag(IMAGE_TOGGLE, ui_epoch)),
+      menu_tag: player.is_some().then_some(action_tag(OPEN_MENU, ui_epoch)),
       title: truncate(&track.title, 28),
-      title_tag: track.link.is_some().then_some(OPEN_LINK),
+      title_tag: track
+         .link
+         .is_some()
+         .then_some(action_tag(OPEN_LINK, ui_epoch)),
       subtitle,
       progress,
       buttons,
@@ -460,9 +559,7 @@ fn refused(error: spotify::SpotifyError) -> &'static str {
    match error {
       spotify::SpotifyError::Unavailable => "Spotify controls are unavailable",
       spotify::SpotifyError::NoDevice => "No Spotify device is playing",
-      spotify::SpotifyError::PremiumRequired => {
-         "Spotify needs Premium for playback controls"
-      },
+      spotify::SpotifyError::PremiumRequired => "Spotify needs Premium for playback controls",
       spotify::SpotifyError::Failed => "Spotify didn't answer",
    }
 }
@@ -470,11 +567,24 @@ fn refused(error: spotify::SpotifyError) -> &'static str {
 /// Asks the host's player for its state and folds what it knows into the
 /// panel's track: cover art, album, and the transport switches. Returns
 /// whether a player answered, so controls are drawn only for one.
-async fn refresh_player() -> bool {
+async fn refresh_player(expected_epoch: u64) -> Option<bool> {
+   let (expected_ui_epoch, player_request) = STATE.with_borrow_mut(|state| {
+      if state.epoch != expected_epoch {
+         return None;
+      }
+      state.player_request = state.player_request.wrapping_add(1);
+      Some((state.ui_epoch, state.player_request))
+   })?;
    let state = match spotify::state().await {
       Ok(state) => state,
       Err(err) => {
          let has_player = STATE.with_borrow_mut(|state| {
+            if state.epoch != expected_epoch || state.ui_epoch != expected_ui_epoch {
+               return None;
+            }
+            if state.player_request != player_request {
+               return Some(state.player.is_some());
+            }
             if matches!(err, spotify::SpotifyError::Failed) {
                state.poll_failures = state.poll_failures.saturating_add(1);
                if state.poll_failures >= 3 {
@@ -484,14 +594,53 @@ async fn refresh_player() -> bool {
                state.poll_failures = 0;
                state.player = None;
             }
-            state.player.is_some()
+            Some(state.player.is_some())
          });
+         let has_player = has_player?;
          redraw();
-         return has_player;
+         return Some(has_player);
       },
    };
-   STATE.with_borrow_mut(|held| {
+   let has_player = STATE.with_borrow_mut(|held| {
+      if held.epoch != expected_epoch || held.ui_epoch != expected_ui_epoch {
+         return None;
+      }
+      if held.player_request != player_request {
+         return Some(held.player.is_some());
+      }
       held.poll_failures = 0;
+      let player_track_id = if state.item_type.as_deref() == Some("track") {
+         state.track_id.as_deref().filter(|id| valid_id(id))
+      } else {
+         None
+      };
+      let item_changed = held.track.as_ref().is_some_and(|track| {
+         if let Some(id) = player_track_id {
+            track.track_id.as_deref() != Some(id)
+         } else {
+            state.item_type.is_some()
+               && (track.title != state.title
+                  || !state.artists.is_empty() && track.artists != state.artists)
+         }
+      });
+      if item_changed {
+         held.ui_epoch = held.ui_epoch.wrapping_add(1);
+         held.cover_expanded = false;
+         held.dialog = None;
+         held.image = None;
+         held.paused_since = None;
+         if let Some(track) = &mut held.track {
+            track.title.clear();
+            track.artists.clear();
+            track.album = None;
+            track.album_id = None;
+            track.track_id = None;
+            track.link = None;
+            track.start = 0;
+            track.end = 0;
+         }
+         cancel_sliders(held);
+      }
       if state.is_playing {
          held.paused_since = None;
       } else {
@@ -536,17 +685,20 @@ async fn refresh_player() -> bool {
          held.image = Some(url);
       }
       held.player = Some(Player {
-         is_playing: state.is_playing,
-         shuffle: state.shuffle,
-         repeat: state.repeat,
-         volume: state.volume_percent,
-         position: state.progress_ms,
-         duration: state.duration_ms,
-         device: state.device_name,
+         is_playing:  state.is_playing,
+         shuffle:     state.shuffle,
+         repeat:      state.repeat,
+         volume:      state.volume_percent,
+         position:    state.progress_ms,
+         duration:    state.duration_ms,
+         device:      state.device_name,
          observed_at: now(),
       });
+      Some(true)
    });
-   true
+   let has_player = has_player?;
+   redraw();
+   Some(has_player)
 }
 
 const PAUSE_HIDE_MS: u64 = 300_000;
@@ -567,6 +719,7 @@ fn redraw() {
                state.player.as_ref(),
                state.image.as_deref(),
                state.cover_expanded,
+               state.ui_epoch,
             )));
          } else {
             panel.update(None);
@@ -579,9 +732,7 @@ fn redraw() {
 /// no sign-in. Only Spotify's own picture host is taken.
 async fn cover(id: &str) -> Option<String> {
    let target = format!("https://open.spotify.com/track/{id}");
-   let encoded = target
-      .replace(':', "%3A")
-      .replace('/', "%2F");
+   let encoded = target.replace(':', "%3A").replace('/', "%2F");
    let response = fetch(HttpRequest {
       method:  HttpMethod::Get,
       url:     format!("https://open.spotify.com/oembed?url={encoded}"),
@@ -600,7 +751,8 @@ async fn cover(id: &str) -> Option<String> {
       .filter(|url| url.starts_with("https://i.scdn.co/"))
 }
 
-/// Whether `track` is the same song already showing (ignoring drifting activity timestamps).
+/// Whether `track` is the same song already showing (ignoring drifting activity
+/// timestamps).
 fn same_track(shown: &Track, track: &Track) -> bool {
    match (&shown.track_id, &track.track_id) {
       (Some(a), Some(b)) => a == b,
@@ -612,7 +764,7 @@ fn same_track(shown: &Track, track: &Track) -> bool {
 /// Replace the displayed activity. Start one clock loop only when the track
 /// changes, so repeated session updates do not accumulate redraw loops or reset
 /// expanded cover state when timestamps shift on pause/seek.
-fn update_track(track: Option<Track>) -> Option<Track> {
+fn update_track(track: Option<Track>) -> Option<(Track, u64)> {
    STATE.with_borrow_mut(|state| {
       if let (Some(shown), Some(incoming)) = (&mut state.track, &track)
          && same_track(shown, incoming)
@@ -625,6 +777,8 @@ fn update_track(track: Option<Track>) -> Option<Track> {
          return None;
       }
       state.epoch += 1;
+      state.ui_epoch = state.ui_epoch.wrapping_add(1);
+      cancel_sliders(state);
       state.track = track;
       state.player = None;
       state.image = None;
@@ -634,12 +788,12 @@ fn update_track(track: Option<Track>) -> Option<Track> {
       state.dialog = None;
       if let Some(panel) = &state.panel {
          if let Some(track) = &state.track {
-            panel.update(Some(&drawn(track, None, None, false)));
+            panel.update(Some(&drawn(track, None, None, false, state.ui_epoch)));
          } else {
             panel.update(None);
          }
       }
-      state.track.clone()
+      state.track.clone().map(|track| (track, state.epoch))
    })
 }
 
@@ -651,14 +805,19 @@ fn epoch() -> u64 {
 /// Runs one transport control, refreshes the panel from the player's answer,
 /// and says why Spotify refused, when it did.
 async fn control(
+   expected_epoch: u64,
+   ui_epoch: u64,
    run: impl Future<Output = Result<(), spotify::SpotifyError>>,
 ) {
+   if !action_is_current(expected_epoch, ui_epoch) {
+      return;
+   }
    match run.await {
       Ok(()) => {
-         refresh_player().await;
-         redraw();
+         let _ = refresh_player(expected_epoch).await;
       },
-      Err(error) => toast(refused(error)),
+      Err(error) if action_is_current(expected_epoch, ui_epoch) => toast(refused(error)),
+      Err(_) => {},
    }
 }
 
@@ -703,37 +862,49 @@ fn stack(gap: Space) -> Stack {
 /// The seek and volume dialog: the cover large, the track's names, a slider
 /// to move within it, one for volume, and the track's links. Sliders a
 /// build cannot draw are left out rather than drawn dead.
-async fn open_controls() -> Result<(), UiError> {
-   if !refresh_player().await {
-      toast(refused(spotify::SpotifyError::Unavailable));
-      return Ok(());
+async fn open_controls(expected_epoch: u64, expected_ui_epoch: u64) -> Result<(), UiError> {
+   match refresh_player(expected_epoch).await {
+      Some(true) => {},
+      Some(false) => {
+         toast(refused(spotify::SpotifyError::Unavailable));
+         return Ok(());
+      },
+      None => return Ok(()),
    }
-   let (track, player, image) = STATE.with_borrow(|state| {
+   let (track, player, image, ui_epoch) = STATE.with_borrow(|state| {
       (
          state.track.clone(),
          state.player.clone(),
          state.image.clone(),
+         state.ui_epoch,
       )
    });
+   if ui_epoch != expected_ui_epoch || current_user() != STATE.with_borrow(|state| state.me) {
+      return Ok(());
+   }
    let (Some(track), Some(player)) = (track, player) else {
       return Ok(());
    };
-   let root = Node::create(DIALOG_TEXT, &Component::Column(stack(Space::Sm)))?;
+   let dialog_epoch = STATE.with_borrow_mut(|state| {
+      state.dialog_counter = state.dialog_counter.wrapping_add(1).max(1);
+      state.dialog_counter
+   });
+   let root = Node::create(
+      action_tag(DIALOG_TEXT, dialog_epoch),
+      &Component::Column(stack(Space::Sm)),
+   )?;
    if let Some(url) = &image {
       let cover = Node::create(
          DIALOG_TEXT,
          &Component::Image(Image {
-            url: url.clone(),
-            width: 288,
+            url:    url.clone(),
+            width:  288,
             height: 288,
          }),
       )?;
       root.insert(&cover, None);
    }
-   root.insert(
-      &text_node(track.title.clone(), TextStyle::Heading)?,
-      None,
-   );
+   root.insert(&text_node(track.title.clone(), TextStyle::Heading)?, None);
    if !track.artists.is_empty() {
       root.insert(&text_node(track.artists.clone(), TextStyle::Body)?, None);
    }
@@ -741,38 +912,36 @@ async fn open_controls() -> Result<(), UiError> {
       root.insert(&text_node(album.clone(), TextStyle::Muted)?, None);
    }
    let (at, span) = elapsed(&track, Some(&player)).unwrap_or_default();
-   let status = text_node(format!("{} / {}", format(at), format(span)), TextStyle::Muted)?;
+   let status = text_node(
+      format!("{} / {}", format(at), format(span)),
+      TextStyle::Muted,
+   )?;
    root.insert(&status, None);
 
-   let seek = (span > 0).then(|| {
-      Node::create_slider(
-         SEEK_SLIDER,
-         &Slider {
-            min: 0.0,
-            max: span as f32,
-            step: 1000.0,
+   let seek = (span > 0)
+      .then(|| {
+         Node::create_slider(action_tag(SEEK_SLIDER, dialog_epoch), &Slider {
+            min:   0.0,
+            max:   span as f32,
+            step:  1000.0,
             value: at as f32,
             marks: Vec::new(),
-         },
-      )
-      .ok()
-   })
-   .flatten();
+         })
+         .ok()
+      })
+      .flatten();
    if let Some(slider) = &seek {
       root.insert(&text_node("Seek".to_owned(), TextStyle::Label)?, None);
       root.insert(slider, None);
    }
    let volume = player.volume.and_then(|percent| {
-      Node::create_slider(
-         VOLUME_SLIDER,
-         &Slider {
-            min: 0.0,
-            max: 100.0,
-            step: 1.0,
-            value: percent as f32,
-            marks: Vec::new(),
-         },
-      )
+      Node::create_slider(action_tag(VOLUME_SLIDER, dialog_epoch), &Slider {
+         min:   0.0,
+         max:   100.0,
+         step:  1.0,
+         value: percent as f32,
+         marks: Vec::new(),
+      })
       .ok()
    });
    if let Some(slider) = &volume {
@@ -782,14 +951,17 @@ async fn open_controls() -> Result<(), UiError> {
 
    let footer = Node::create(DIALOG_TEXT, &Component::Row(stack(Space::Sm)))?;
    if track.link.is_some() {
-      for (tag, label) in [(DIALOG_COPY, "Copy track link"), (DIALOG_OPEN, "Open in Spotify")] {
+      for (action, label) in [
+         (DIALOG_COPY, "Copy track link"),
+         (DIALOG_OPEN, "Open in Spotify"),
+      ] {
          let button = Node::create(
-            tag,
+            action_tag(action, dialog_epoch),
             &Component::Button(Button {
-               label: label.to_owned(),
-               icon: None,
-               style: ButtonStyle::Secondary,
-               active: false,
+               label:    label.to_owned(),
+               icon:     None,
+               style:    ButtonStyle::Secondary,
+               active:   false,
                disabled: false,
             }),
          )?;
@@ -798,25 +970,178 @@ async fn open_controls() -> Result<(), UiError> {
    }
    let mounted = open_dialog(
       &Dialog {
-         title: "Spotify".to_owned(),
+         title:    "Spotify".to_owned(),
          subtitle: player.device.clone(),
-         size: DialogSize::Medium,
+         size:     DialogSize::Medium,
       },
       &root,
       Some(&footer),
    )?;
-   STATE.with_borrow_mut(|state| {
+   let user = current_user();
+   let mut pending = Some((mounted, status));
+   let installed = STATE.with_borrow_mut(|state| {
+      if state.dialog_counter != dialog_epoch
+         || state.epoch != expected_epoch
+         || state.ui_epoch != ui_epoch
+         || state.me != user
+      {
+         return false;
+      }
+      let Some((mounted, status)) = pending.take() else {
+         return false;
+      };
+      state.dialog_epoch = dialog_epoch;
+      cancel_sliders(state);
       state.dialog = Some(Controls {
          _mounted: mounted,
          status,
       });
+      true
    });
+   drop(pending);
+   if !installed {
+      return Ok(());
+   }
    Ok(())
 }
 
-/// Whether Spotify has had enough time to accept another write during a drag.
-fn quiet(last: u64) -> bool {
-   now().saturating_sub(last) >= 1000
+enum SliderAction {
+   SeekNow(u64),
+   SeekAfter(u32, u64),
+   VolumeNow(u32),
+   VolumeAfter(u32, u64),
+}
+
+fn queue_seek(ui_epoch: u64, at: u64) -> Option<SliderAction> {
+   let current = now();
+   STATE.with_borrow_mut(|state| {
+      if state.ui_epoch != ui_epoch || state.dialog.is_none() {
+         return None;
+      }
+      let elapsed = current.saturating_sub(state.last_seek);
+      if elapsed >= 1000 {
+         state.last_seek = current;
+         state.pending_seek = None;
+         state.seek_flush = None;
+         return Some(SliderAction::SeekNow(at));
+      }
+      state.pending_seek = Some(at);
+      if state.seek_flush.is_some() {
+         return None;
+      }
+      state.slider_serial = state.slider_serial.wrapping_add(1).max(1);
+      let id = state.slider_serial;
+      state.seek_flush = Some(id);
+      Some(SliderAction::SeekAfter(
+         u32::try_from(1000 - elapsed).unwrap_or(1000),
+         id,
+      ))
+   })
+}
+
+fn queue_volume(ui_epoch: u64, percent: u32) -> Option<SliderAction> {
+   let current = now();
+   STATE.with_borrow_mut(|state| {
+      if state.ui_epoch != ui_epoch || state.dialog.is_none() {
+         return None;
+      }
+      let elapsed = current.saturating_sub(state.last_volume);
+      if elapsed >= 1000 {
+         state.last_volume = current;
+         state.pending_volume = None;
+         state.volume_flush = None;
+         return Some(SliderAction::VolumeNow(percent));
+      }
+      state.pending_volume = Some(percent);
+      if state.volume_flush.is_some() {
+         return None;
+      }
+      state.slider_serial = state.slider_serial.wrapping_add(1).max(1);
+      let id = state.slider_serial;
+      state.volume_flush = Some(id);
+      Some(SliderAction::VolumeAfter(
+         u32::try_from(1000 - elapsed).unwrap_or(1000),
+         id,
+      ))
+   })
+}
+
+fn flush_seek(ui_epoch: u64, id: u64) -> Option<u64> {
+   STATE.with_borrow_mut(|state| {
+      if state.ui_epoch != ui_epoch || state.dialog.is_none() || state.seek_flush != Some(id) {
+         return None;
+      }
+      state.seek_flush = None;
+      let at = state.pending_seek.take()?;
+      state.last_seek = now();
+      Some(at)
+   })
+}
+
+fn flush_volume(ui_epoch: u64, id: u64) -> Option<u32> {
+   STATE.with_borrow_mut(|state| {
+      if state.ui_epoch != ui_epoch || state.dialog.is_none() || state.volume_flush != Some(id) {
+         return None;
+      }
+      state.volume_flush = None;
+      let percent = state.pending_volume.take()?;
+      state.last_volume = now();
+      Some(percent)
+   })
+}
+
+async fn send_seek(at: u64, expected_epoch: u64, ui_epoch: u64) {
+   if !action_is_current(expected_epoch, ui_epoch) {
+      return;
+   }
+   match spotify::seek(at).await {
+      Ok(()) => {
+         let _ = refresh_player(expected_epoch).await;
+      },
+      Err(error) if action_is_current(expected_epoch, ui_epoch) => toast(refused(error)),
+      Err(_) => {},
+   }
+}
+
+async fn send_volume(percent: u32, expected_epoch: u64, ui_epoch: u64) {
+   if !action_is_current(expected_epoch, ui_epoch) {
+      return;
+   }
+   match spotify::set_volume(percent).await {
+      Ok(()) => {
+         let _ = refresh_player(expected_epoch).await;
+      },
+      Err(error) if action_is_current(expected_epoch, ui_epoch) => toast(refused(error)),
+      Err(_) => {},
+   }
+}
+
+async fn slider_seek(at: u64, expected_epoch: u64, ui_epoch: u64) {
+   match queue_seek(ui_epoch, at) {
+      Some(SliderAction::SeekNow(at)) => send_seek(at, expected_epoch, ui_epoch).await,
+      Some(SliderAction::SeekAfter(wait, id)) => {
+         sleep(wait).await;
+         if let Some(at) = flush_seek(ui_epoch, id) {
+            send_seek(at, expected_epoch, ui_epoch).await;
+         }
+      },
+      _ => {},
+   }
+}
+
+async fn slider_volume(percent: u32, expected_epoch: u64, ui_epoch: u64) {
+   match queue_volume(ui_epoch, percent) {
+      Some(SliderAction::VolumeNow(percent)) => {
+         send_volume(percent, expected_epoch, ui_epoch).await;
+      },
+      Some(SliderAction::VolumeAfter(wait, id)) => {
+         sleep(wait).await;
+         if let Some(percent) = flush_volume(ui_epoch, id) {
+            send_volume(percent, expected_epoch, ui_epoch).await;
+         }
+      },
+      _ => {},
+   }
 }
 
 struct SpotifyNowPlaying;
@@ -860,6 +1185,25 @@ impl Plugin for SpotifyNowPlaying {
       Ok(())
    }
 
+   async fn account_switched(user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.epoch += 1;
+         state.ui_epoch = state.ui_epoch.wrapping_add(1);
+         cancel_sliders(state);
+         state.me = Some(user);
+         state.track = None;
+         state.player = None;
+         state.image = None;
+         state.cover_expanded = false;
+         state.paused_since = None;
+         state.poll_failures = 0;
+         state.dialog = None;
+         if let Some(panel) = &state.panel {
+            panel.update(None);
+         }
+      });
+   }
+
    async fn gateway_event(_tag: u32, payload: &Payload) {
       let json = payload.json();
       let event = payload.event();
@@ -872,6 +1216,8 @@ impl Plugin for SpotifyNowPlaying {
          STATE.with_borrow_mut(|state| {
             if me != state.me {
                state.epoch += 1;
+               state.ui_epoch = state.ui_epoch.wrapping_add(1);
+               cancel_sliders(state);
                state.track = None;
                state.player = None;
                state.image = None;
@@ -888,10 +1234,14 @@ impl Plugin for SpotifyNowPlaying {
          track_from_ready(&json)
       } else if event == "SESSIONS_REPLACE" {
          let next = track_from_sessions_replace(&json);
-         if next.is_none() && STATE.with_borrow(|state| state.track.is_some()) {
-            if refresh_player().await {
-               redraw();
-               return;
+         if next.is_none()
+            && let Some(expected_epoch) =
+               STATE.with_borrow(|state| state.track.is_some().then_some(state.epoch))
+         {
+            match refresh_player(expected_epoch).await {
+               Some(true) => return,
+               Some(false) => {},
+               None => return,
             }
          }
          next
@@ -899,32 +1249,39 @@ impl Plugin for SpotifyNowPlaying {
          return;
       };
 
-      let Some(track) = update_track(track) else {
+      let Some((track, shown_epoch)) = update_track(track) else {
          return;
       };
       // Fold in what the player knows, and cover art it did not name.
-      let answered = refresh_player().await;
+      let Some(answered) = refresh_player(shown_epoch).await else {
+         return;
+      };
       if !answered
          && let Some(id) = track.track_id.clone()
-         && STATE.with_borrow(|state| state.image.is_none())
+         && STATE.with_borrow(|state| state.epoch == shown_epoch && state.image.is_none())
          && let Some(url) = cover(&id).await
       {
          STATE.with_borrow_mut(|state| {
-            if state.track.as_ref().is_some_and(|shown| shown.track_id.as_deref() == Some(&id)) {
+            if state.epoch == shown_epoch
+               && state
+                  .track
+                  .as_ref()
+                  .is_some_and(|shown| shown.track_id.as_deref() == Some(&id))
+            {
                state.image = Some(url);
             }
          });
+      }
+      if epoch() != shown_epoch {
+         return;
       }
       redraw();
 
       // One loop per track: redraw each second so progress moves, and ask
       // the player again every ten seconds so its switches stay honest.
-      let shown_epoch = epoch();
       let mut ticks = 0_u32;
       loop {
-         let live = STATE.with_borrow(|state| {
-            state.epoch == shown_epoch && state.track.is_some()
-         });
+         let live = STATE.with_borrow(|state| state.epoch == shown_epoch && state.track.is_some());
          if !live {
             break;
          }
@@ -939,6 +1296,8 @@ impl Plugin for SpotifyNowPlaying {
             STATE.with_borrow_mut(|state| {
                if state.epoch == shown_epoch {
                   state.epoch += 1;
+                  state.ui_epoch = state.ui_epoch.wrapping_add(1);
+                  cancel_sliders(state);
                   state.track = None;
                   state.player = None;
                   state.image = None;
@@ -955,15 +1314,44 @@ impl Plugin for SpotifyNowPlaying {
          }
          let wait = 1000 - now() % 1000;
          sleep(u32::try_from(wait).unwrap_or(1000)).await;
+         if epoch() != shown_epoch {
+            break;
+         }
          ticks += 1;
-         if ticks % 10 == 0 {
-            refresh_player().await;
+         if ticks % 10 == 0 && refresh_player(shown_epoch).await.is_none() {
+            break;
+         }
+         if epoch() != shown_epoch {
+            break;
          }
          redraw();
       }
    }
 
    async fn ui_event(tag: u32, event: ui_handler::Event, _place: Place) {
+      if matches!(&event, ui_handler::Event::Dismissed) {
+         let user = current_user();
+         STATE.with_borrow_mut(|state| {
+            if tag & ACTION_MASK != DIALOG_TEXT
+               || tag >> ACTION_BITS != (state.dialog_epoch & UI_GENERATION_MASK) as u32
+               || state.me != user
+               || state.dialog.is_none()
+            {
+               return;
+            }
+            state.dialog = None;
+            cancel_sliders(state);
+         });
+         return;
+      }
+      let context = if dialog_action(tag) {
+         dialog_context(tag)
+      } else {
+         action_context(tag)
+      };
+      let Some((tag, expected_epoch, ui_epoch)) = context else {
+         return;
+      };
       match (tag, event) {
          (COPY_LINK | DIALOG_COPY, ui_handler::Event::Press) => {
             if let Some(link) =
@@ -974,9 +1362,7 @@ impl Plugin for SpotifyNowPlaying {
             }
          },
          (OPEN_LINK | DIALOG_OPEN, ui_handler::Event::Press) => {
-            let target = STATE.with_borrow(|state| {
-               state.track.as_ref().and_then(|track| open_target(track))
-            });
+            let target = STATE.with_borrow(|state| state.track.as_ref().and_then(open_target));
             match target {
                Some(url) => {
                   if open_url(&url).is_err() {
@@ -987,13 +1373,16 @@ impl Plugin for SpotifyNowPlaying {
             }
          },
          (IMAGE_TOGGLE, ui_handler::Event::Press) => {
+            if !action_is_current(expected_epoch, ui_epoch) {
+               return;
+            }
             STATE.with_borrow_mut(|state| {
                state.cover_expanded = !state.cover_expanded;
             });
             redraw();
          },
          (OPEN_MENU, ui_handler::Event::Press) => {
-            if let Err(err) = open_controls().await {
+            if let Err(err) = open_controls(expected_epoch, ui_epoch).await {
                toast(&format!("no controls here: {}", err.name()));
             }
          },
@@ -1010,95 +1399,74 @@ impl Plugin for SpotifyNowPlaying {
                return;
             }
             let ms = (frac.clamp(0.0, 1.0) * span as f64).round() as u64;
-            STATE.with_borrow_mut(|state| {
-               if let Some(player) = &mut state.player {
-                  player.position = Some(ms);
-                  player.observed_at = now();
-               }
-            });
-            redraw();
-            if let Err(error) = spotify::seek(ms).await {
-               toast(refused(error));
+            if !action_is_current(expected_epoch, ui_epoch) {
+               return;
             }
-            refresh_player().await;
-            redraw();
+            match spotify::seek(ms).await {
+               Ok(()) => {
+                  let _ = refresh_player(expected_epoch).await;
+               },
+               Err(error) if action_is_current(expected_epoch, ui_epoch) => {
+                  toast(refused(error));
+               },
+               Err(_) => {},
+            }
          },
          (SHUFFLE, ui_handler::Event::Press) => {
-            let on = STATE.with_borrow_mut(|state| {
-               let on = state.player.as_ref().map_or(true, |player| !player.shuffle);
-               if let Some(player) = &mut state.player {
-                  player.shuffle = on;
-               }
-               on
-            });
-            redraw();
-            control(spotify::set_shuffle(on)).await;
+            let Some(on) =
+               STATE.with_borrow(|state| state.player.as_ref().map(|player| !player.shuffle))
+            else {
+               return;
+            };
+            control(expected_epoch, ui_epoch, spotify::set_shuffle(on)).await;
          },
          (PREVIOUS, ui_handler::Event::Press) => {
             if Options::load().restart_on_previous && position_ms() > 3000 {
-               control(spotify::seek(0)).await;
+               control(expected_epoch, ui_epoch, spotify::seek(0)).await;
             } else {
-               control(spotify::previous()).await;
+               control(expected_epoch, ui_epoch, spotify::previous()).await;
             }
          },
          (PLAY_PAUSE, ui_handler::Event::Press) => {
-            let playing = STATE.with_borrow_mut(|state| {
-               let playing = state.player.as_ref().is_some_and(|player| player.is_playing);
-               let at = state
-                  .track
+            let playing = STATE.with_borrow(|state| {
+               state
+                  .player
                   .as_ref()
-                  .and_then(|track| elapsed(track, state.player.as_ref()))
-                  .map(|(at, _)| at);
-               if let Some(player) = &mut state.player {
-                  player.is_playing = !playing;
-                  if let Some(at) = at {
-                     player.position = Some(at);
-                     player.observed_at = now();
-                  }
-               }
-               state.paused_since = if playing { Some(now()) } else { None };
-               playing
+                  .is_some_and(|player| player.is_playing)
             });
-            redraw();
             if playing {
-               control(spotify::pause()).await;
+               control(expected_epoch, ui_epoch, spotify::pause()).await;
             } else {
-               control(spotify::play()).await;
+               control(expected_epoch, ui_epoch, spotify::play()).await;
             }
          },
-         (NEXT, ui_handler::Event::Press) => control(spotify::next()).await,
+         (NEXT, ui_handler::Event::Press) => {
+            control(expected_epoch, ui_epoch, spotify::next()).await;
+         },
          (REPEAT, ui_handler::Event::Press) => {
-            let next = STATE.with_borrow_mut(|state| {
-               let next = state.player.as_ref().map_or(
-                  spotify::RepeatState::Context,
-                  |player| match player.repeat {
+            let Some(next) = STATE.with_borrow(|state| {
+               state.player.as_ref().map(|player| {
+                  match player.repeat {
                      spotify::RepeatState::Off => spotify::RepeatState::Context,
                      spotify::RepeatState::Context => spotify::RepeatState::Track,
                      spotify::RepeatState::Track => spotify::RepeatState::Off,
-                  },
-               );
-               if let Some(player) = &mut state.player {
-                  player.repeat = next;
-               }
-               next
-            });
-            redraw();
-            control(spotify::set_repeat(next)).await;
+                  }
+               })
+            }) else {
+               return;
+            };
+            control(expected_epoch, ui_epoch, spotify::set_repeat(next)).await;
          },
          (SEEK_SLIDER, ui_handler::Event::Input(value)) => {
             let Ok(at) = value.parse::<f64>() else {
                return;
             };
-            let at = at.max(0.0) as u64;
-            if !STATE.with_borrow(|state| quiet(state.last_seek)) {
-               return;
-            }
-            STATE.with_borrow_mut(|state| state.last_seek = now());
             let (_, span) = STATE.with_borrow(|state| {
                state.track.as_ref().map_or((0, 0), |track| {
                   elapsed(track, state.player.as_ref()).unwrap_or_default()
                })
             });
+            let at = at.clamp(0.0, span as f64).round() as u64;
             STATE.with_borrow(|state| {
                if let Some(dialog) = &state.dialog {
                   let _ = dialog.status.update(&Component::Text(Text {
@@ -1108,8 +1476,8 @@ impl Plugin for SpotifyNowPlaying {
                   }));
                }
             });
-            if let Err(error) = spotify::seek(at).await {
-               toast(refused(error));
+            if span > 0 {
+               slider_seek(at, expected_epoch, ui_epoch).await;
             }
          },
          (VOLUME_SLIDER, ui_handler::Event::Input(value)) => {
@@ -1117,16 +1485,7 @@ impl Plugin for SpotifyNowPlaying {
                return;
             };
             let percent = at.clamp(0.0, 100.0) as u32;
-            if !STATE.with_borrow(|state| quiet(state.last_volume)) {
-               return;
-            }
-            STATE.with_borrow_mut(|state| state.last_volume = now());
-            if let Err(error) = spotify::set_volume(percent).await {
-               toast(refused(error));
-            }
-         },
-         (_, ui_handler::Event::Dismissed) => {
-            STATE.with_borrow_mut(|state| state.dialog = None);
+            slider_volume(percent, expected_epoch, ui_epoch).await;
          },
          _ => {},
       }

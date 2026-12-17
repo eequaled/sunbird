@@ -223,6 +223,47 @@ scenario!(seek_and_volume_dialog_slides_the_player, |app| {
    assert_eq!(app.spotify_actions(), ["seek 42000", "volume 25"]);
 });
 
+scenario!(an_invalid_player_id_keeps_the_controls_dialog_open, |app| {
+   let mut local_track = playing();
+   local_track.track_id = Some("local-track-id".to_owned());
+   app.spotify(Some(local_track));
+   app.change(Change::SessionsInReady {
+      activities: PLAYING,
+   });
+
+   app.press_panel_menu();
+   assert_eq!(app.page().title(), "Spotify");
+
+   // A successful control refreshes the player's state again. The local ID
+   // should not make that refresh look like a different track.
+   app.press_panel_button(2);
+   assert_eq!(app.page().title(), "Spotify");
+});
+
+scenario!(does_not_keep_old_metadata_when_the_player_changes_items, |app| {
+   app.spotify(Some(playing()));
+   app.change(Change::SessionsInReady {
+      activities: PLAYING,
+   });
+
+   let mut next_track = playing();
+   next_track.track_id = Some("3n3Ppam7vgaVa1iaRUc9Lp".to_owned());
+   next_track.title.clear();
+   next_track.artists.clear();
+   next_track.album_id = None;
+   next_track.album_name = None;
+   next_track.image_url = None;
+   app.spotify(Some(next_track));
+
+   // The successful pause refresh sees the changed item and its empty metadata.
+   app.press_panel_button(2);
+
+   let panel = app.panel().expect("the new track is still shown");
+   assert_eq!(panel.title, "");
+   assert_eq!(panel.subtitle, "");
+   assert_eq!(panel.image, None);
+});
+
 scenario!(does_not_offer_a_link_for_an_invalid_id, |app| {
    app.change(Change::SessionsInReady {
       activities: r#"[{"name":"Spotify","type":2,"details":"A Song","sync_id":"not-a-spotify-id"}]"#,

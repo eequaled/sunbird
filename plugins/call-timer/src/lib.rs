@@ -91,7 +91,7 @@ struct CallTimer;
    platform: "desktop",
    grants: [gateway],
    description: "Shows how long you have been in a voice call (Desktop, after a restart)",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "pieter0101",
 )]
 impl Plugin for CallTimer {

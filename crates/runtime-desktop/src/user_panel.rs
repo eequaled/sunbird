@@ -186,11 +186,6 @@ const BUTTON: usize = 0x10;
 const LEFT: u8 = 2;
 const RIGHT: u8 = 3;
 
-static SEEK_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SEEK_STEPS: [u8; 25] = [
-   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-];
-
 /// Hooks the user panel render from [`crate::prepare`], after the composer
 /// buttons hooked `Div::id`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -279,7 +274,8 @@ unsafe extern "C" fn detour(
    });
    IN_PANEL.set(outer);
    if !CARDS.replace(cards).is_empty() {
-      // A `Div` has no drop of its own here, so cards the wrap call never took leak.
+      // A `Div` has no drop of its own here, so cards the wrap call never took
+      // leak.
       log::warn!("user panel: the render returned before its wrap call");
    }
    out
@@ -604,7 +600,6 @@ fn progress_bar(
    bar = push_div(bar, filled);
    bar_hit = push_div(bar_hit, bar);
    if let Some(seek_id) = progress.seek_id {
-      SEEK_TARGET.store(seek_id, std::sync::atomic::Ordering::Relaxed);
       let mut overlay = h_row(0.0, false)?;
       style_div(&mut overlay, |s| {
          s.set(s.at.position, POSITION_ABSOLUTE);
@@ -615,14 +610,14 @@ fn progress_bar(
          s.length(s.at.size[0], W_FULL);
          s.length(s.at.size[1], W_FULL);
       });
-      for step in &SEEK_STEPS {
+      for vtable in &SEEK_VTBL {
          let mut seg = raw_div()?;
          style_div(&mut seg, |s| {
             s.length(s.at.size[0], crate::gpui::fraction(1.0 / 25.0));
             s.length(s.at.size[1], W_FULL);
             s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
          });
-         modal::listen_mouse_down(&mut seg, ptr::from_ref(step).cast_mut(), &SEEK_VTBL);
+         modal::listen_mouse_down(&mut seg, seek_id as *mut u8, vtable);
          overlay = push_div(overlay, seg);
       }
       bar_hit = push_div(bar_hit, overlay);
@@ -709,17 +704,85 @@ static RIGHT_MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
-static SEEK_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
-   size:          0,
-   align:         1,
-   call_once:     seek_press as *const c_void,
-   call_mut:      seek_press as *const c_void,
-   call:          seek_press as *const c_void,
-   extra:         ptr::null(),
-};
-
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+
+unsafe fn seek_press_at(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   step: u8,
+) {
+   let _ = panic::catch_unwind(|| {
+      if phase == modal::PHASE_BUBBLE
+         && modal::hovered(hitbox, window)
+         && unsafe { event.add(BUTTON).read() } == LEFT
+      {
+         let seek_id = data as u64;
+         if seek_id != 0 {
+            seek(seek_id, step);
+         }
+      }
+   });
+}
+
+macro_rules! seek_listeners {
+   ($($name:ident = $step:literal),+ $(,)?) => {
+      $(
+         unsafe fn $name(
+            data: *const u8,
+            event: *mut u8,
+            phase: u8,
+            hitbox: *const c_void,
+            window: *const c_void,
+            _app: *mut u8,
+         ) {
+            unsafe { seek_press_at(data, event, phase, hitbox, window, $step) };
+         }
+      )+
+
+      static SEEK_VTBL: [RcFnVtbl; 25] = [
+         $(RcFnVtbl {
+            drop_in_place: noop_drop as *const c_void,
+            size:          0,
+            align:         1,
+            call_once:     $name as *const c_void,
+            call_mut:      $name as *const c_void,
+            call:          $name as *const c_void,
+            extra:         ptr::null(),
+         }),+
+      ];
+   };
+}
+
+seek_listeners!(
+   seek_press_0 = 0,
+   seek_press_1 = 1,
+   seek_press_2 = 2,
+   seek_press_3 = 3,
+   seek_press_4 = 4,
+   seek_press_5 = 5,
+   seek_press_6 = 6,
+   seek_press_7 = 7,
+   seek_press_8 = 8,
+   seek_press_9 = 9,
+   seek_press_10 = 10,
+   seek_press_11 = 11,
+   seek_press_12 = 12,
+   seek_press_13 = 13,
+   seek_press_14 = 14,
+   seek_press_15 = 15,
+   seek_press_16 = 16,
+   seek_press_17 = 17,
+   seek_press_18 = 18,
+   seek_press_19 = 19,
+   seek_press_20 = 20,
+   seek_press_21 = 21,
+   seek_press_22 = 22,
+   seek_press_23 = 23,
+   seek_press_24 = 24,
+);
 
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn mouse_press(
@@ -774,28 +837,6 @@ unsafe fn right_mouse_press(
    });
 }
 
-unsafe fn seek_press(
-   data: *const u8,
-   event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = panic::catch_unwind(|| {
-      if phase == modal::PHASE_BUBBLE
-         && modal::hovered(hitbox, window)
-         && unsafe { event.add(BUTTON).read() } == LEFT
-      {
-         let step = unsafe { *data };
-         let seek_id = SEEK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
-         if seek_id != 0 {
-            seek(seek_id, step);
-         }
-      }
-   });
-}
-
 enum PanelAction {
    Press(u64),
    Seek(u64, u8),
@@ -816,11 +857,11 @@ fn worker() -> &'static mpsc::Sender<PanelAction> {
                      } else if let Some(engine) = phoenix_runtime::engine() {
                         js::ui::press_user_panel_button(&engine, id);
                      }
-                  }
+                  },
                   PanelAction::Seek(seek_id, step) => {
                      let frac = format!("{:.4}", (f32::from(step) + 0.5) / 25.0);
                      phoenix_runtime::wasm_input(seek_id, frac);
-                  }
+                  },
                }
             }
          });
