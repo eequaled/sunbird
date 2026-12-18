@@ -138,6 +138,11 @@ struct Player {
    observed_at: u64,
 }
 
+enum PlayerRefresh {
+   Current(bool),
+   Superseded(bool),
+}
+
 /// The seek and volume dialog while it is on screen. Its sliders need no
 /// handle from here: they stay in the mounted tree, and dragging one sends
 /// its value to this plugin.
@@ -565,9 +570,9 @@ fn refused(error: spotify::SpotifyError) -> &'static str {
 }
 
 /// Asks the host's player for its state and folds what it knows into the
-/// panel's track: cover art, album, and the transport switches. Returns
-/// whether a player answered, so controls are drawn only for one.
-async fn refresh_player(expected_epoch: u64) -> Option<bool> {
+/// panel's track: cover art, album, and the transport switches. A refresh
+/// newer than the answer supersedes it, so stale data is not folded in.
+async fn refresh_player(expected_epoch: u64) -> Option<PlayerRefresh> {
    let (expected_ui_epoch, player_request) = STATE.with_borrow_mut(|state| {
       if state.epoch != expected_epoch {
          return None;
@@ -583,7 +588,7 @@ async fn refresh_player(expected_epoch: u64) -> Option<bool> {
                return None;
             }
             if state.player_request != player_request {
-               return Some(state.player.is_some());
+               return Some(PlayerRefresh::Superseded(state.player.is_some()));
             }
             if matches!(err, spotify::SpotifyError::Failed) {
                state.poll_failures = state.poll_failures.saturating_add(1);
@@ -594,7 +599,11 @@ async fn refresh_player(expected_epoch: u64) -> Option<bool> {
                state.poll_failures = 0;
                state.player = None;
             }
-            Some(state.player.is_some())
+            if state.player.is_none() && state.dialog.take().is_some() {
+               state.ui_epoch = state.ui_epoch.wrapping_add(1);
+               cancel_sliders(state);
+            }
+            Some(PlayerRefresh::Current(state.player.is_some()))
          });
          let has_player = has_player?;
          redraw();
@@ -606,7 +615,7 @@ async fn refresh_player(expected_epoch: u64) -> Option<bool> {
          return None;
       }
       if held.player_request != player_request {
-         return Some(held.player.is_some());
+         return Some(PlayerRefresh::Superseded(held.player.is_some()));
       }
       held.poll_failures = 0;
       let player_track_id = if state.item_type.as_deref() == Some("track") {
@@ -694,7 +703,7 @@ async fn refresh_player(expected_epoch: u64) -> Option<bool> {
          device:      state.device_name,
          observed_at: now(),
       });
-      Some(true)
+      Some(PlayerRefresh::Current(true))
    });
    let has_player = has_player?;
    redraw();
@@ -864,11 +873,12 @@ fn stack(gap: Space) -> Stack {
 /// build cannot draw are left out rather than drawn dead.
 async fn open_controls(expected_epoch: u64, expected_ui_epoch: u64) -> Result<(), UiError> {
    match refresh_player(expected_epoch).await {
-      Some(true) => {},
-      Some(false) => {
+      Some(PlayerRefresh::Current(true)) => {},
+      Some(PlayerRefresh::Current(false)) => {
          toast(refused(spotify::SpotifyError::Unavailable));
          return Ok(());
       },
+      Some(PlayerRefresh::Superseded(_)) => return Ok(()),
       None => return Ok(()),
    }
    let (track, player, image, ui_epoch) = STATE.with_borrow(|state| {
@@ -1239,8 +1249,9 @@ impl Plugin for SpotifyNowPlaying {
                STATE.with_borrow(|state| state.track.is_some().then_some(state.epoch))
          {
             match refresh_player(expected_epoch).await {
-               Some(true) => return,
-               Some(false) => {},
+               Some(PlayerRefresh::Current(true) | PlayerRefresh::Superseded(true)) => return,
+               Some(PlayerRefresh::Current(false)) => {},
+               Some(PlayerRefresh::Superseded(false)) => return,
                None => return,
             }
          }
@@ -1253,16 +1264,16 @@ impl Plugin for SpotifyNowPlaying {
          return;
       };
       // Fold in what the player knows, and cover art it did not name.
-      let Some(answered) = refresh_player(shown_epoch).await else {
+      let Some(_) = refresh_player(shown_epoch).await else {
          return;
       };
-      if !answered
-         && let Some(id) = track.track_id.clone()
+      if let Some(id) = track.track_id.clone()
          && STATE.with_borrow(|state| state.epoch == shown_epoch && state.image.is_none())
          && let Some(url) = cover(&id).await
       {
          STATE.with_borrow_mut(|state| {
             if state.epoch == shown_epoch
+               && state.image.is_none()
                && state
                   .track
                   .as_ref()

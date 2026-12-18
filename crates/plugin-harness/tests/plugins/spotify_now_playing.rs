@@ -237,6 +237,7 @@ scenario!(an_invalid_player_id_keeps_the_controls_dialog_open, |app| {
    // A successful control refreshes the player's state again. The local ID
    // should not make that refresh look like a different track.
    app.press_panel_button(2);
+   assert_eq!(app.panel().unwrap().buttons[2], "Play");
    assert_eq!(app.page().title(), "Spotify");
 });
 

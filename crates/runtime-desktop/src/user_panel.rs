@@ -185,6 +185,7 @@ fn height(panel: &Panel) -> f32 {
 const BUTTON: usize = 0x10;
 const LEFT: u8 = 2;
 const RIGHT: u8 = 3;
+const SEEK_SEGMENTS: usize = 25;
 
 /// Hooks the user panel render from [`crate::prepare`], after the composer
 /// buttons hooked `Div::id`.
@@ -499,14 +500,15 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
 
 /// Attaches left-click and/or right-click handlers to `div`.
 fn attach_clicks(div: &mut RawDiv, left_id: Option<u64>, right_id: Option<u64>) {
-   if left_id.is_some() || right_id.is_some() {
-      style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
-   }
+   let mut interactive = false;
    if let Some(id) = left_id {
-      modal::listen_mouse_down(div, id as *mut u8, &LEFT_MOUSE_VTBL);
+      interactive |= modal::listen_mouse_down(div, id as *mut u8, &LEFT_MOUSE_VTBL);
    }
    if let Some(id) = right_id {
-      modal::listen_mouse_down(div, id as *mut u8, &RIGHT_MOUSE_VTBL);
+      interactive |= modal::listen_mouse_down(div, id as *mut u8, &RIGHT_MOUSE_VTBL);
+   }
+   if interactive {
+      style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
    }
 }
 
@@ -610,17 +612,26 @@ fn progress_bar(
          s.length(s.at.size[0], W_FULL);
          s.length(s.at.size[1], W_FULL);
       });
+      let mut interactive = false;
       for vtable in &SEEK_VTBL {
          let mut seg = raw_div()?;
          style_div(&mut seg, |s| {
-            s.length(s.at.size[0], crate::gpui::fraction(1.0 / 25.0));
+            s.length(
+               s.at.size[0],
+               crate::gpui::fraction(1.0 / SEEK_SEGMENTS as f32),
+            );
             s.length(s.at.size[1], W_FULL);
-            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
          });
-         modal::listen_mouse_down(&mut seg, seek_id as *mut u8, vtable);
+         let listening = modal::listen_mouse_down(&mut seg, seek_id as *mut u8, vtable);
+         if listening {
+            style_div(&mut seg, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+            interactive = true;
+         }
          overlay = push_div(overlay, seg);
       }
-      bar_hit = push_div(bar_hit, overlay);
+      if interactive {
+         bar_hit = push_div(bar_hit, overlay);
+      }
    }
    part = push_div(part, bar_hit);
    let mut times = h_row(0.0, true)?;
@@ -742,7 +753,7 @@ macro_rules! seek_listeners {
          }
       )+
 
-      static SEEK_VTBL: [RcFnVtbl; 25] = [
+      static SEEK_VTBL: [RcFnVtbl; SEEK_SEGMENTS] = [
          $(RcFnVtbl {
             drop_in_place: noop_drop as *const c_void,
             size:          0,
@@ -859,7 +870,7 @@ fn worker() -> &'static mpsc::Sender<PanelAction> {
                      }
                   },
                   PanelAction::Seek(seek_id, step) => {
-                     let frac = format!("{:.4}", (f32::from(step) + 0.5) / 25.0);
+                     let frac = format!("{:.4}", (f32::from(step) + 0.5) / SEEK_SEGMENTS as f32);
                      phoenix_runtime::wasm_input(seek_id, frac);
                   },
                }
