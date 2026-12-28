@@ -569,9 +569,8 @@ fn refused(error: spotify::SpotifyError) -> &'static str {
    }
 }
 
-/// Asks the host's player for its state and folds what it knows into the
-/// panel's track: cover art, album, and the transport switches. A refresh
-/// newer than the answer supersedes it, so stale data is not folded in.
+/// A refresh newer than the answer supersedes it, so stale data is not
+/// folded into the panel.
 async fn refresh_player(expected_epoch: u64) -> Option<PlayerRefresh> {
    let (expected_ui_epoch, player_request) = STATE.with_borrow_mut(|state| {
       if state.epoch != expected_epoch {
@@ -878,7 +877,18 @@ async fn open_controls(expected_epoch: u64, expected_ui_epoch: u64) -> Result<()
          toast(refused(spotify::SpotifyError::Unavailable));
          return Ok(());
       },
-      Some(PlayerRefresh::Superseded(_)) => return Ok(()),
+      Some(PlayerRefresh::Superseded(_)) => {
+         // A poll superseded our refresh; try once more for fresh state
+         // rather than dropping the menu-open intent.
+         match refresh_player(expected_epoch).await {
+            Some(PlayerRefresh::Current(true)) => {},
+            Some(PlayerRefresh::Current(false)) => {
+               toast(refused(spotify::SpotifyError::Unavailable));
+               return Ok(());
+            },
+            _ => return Ok(()),
+         }
+      },
       None => return Ok(()),
    }
    let (track, player, image, ui_epoch) = STATE.with_borrow(|state| {

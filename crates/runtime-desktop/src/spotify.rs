@@ -292,8 +292,11 @@ fn retry_after(sent: &Response) -> Duration {
 /// Sends one player request with the account's credential. A 401 means the
 /// cached credential died early, so it is dropped and the request retried
 /// once with a fresh one. Transient platform errors and 429 rate limits are
-/// also retried once.
+/// also retried once. Platform errors are not retried for relative commands
+/// (`next`, `previous`): a platform error after sending cannot tell whether
+/// Spotify applied the skip, so replaying it could move playback twice.
 fn request(method: &str, route: &str) -> Result<Response, SpotifyError> {
+   let retryable = !matches!(route_path(route), "/next" | "/previous");
    let sent = |token: &str| {
       let attempt = || {
          crate::fetch::send(&Request {
@@ -308,7 +311,7 @@ fn request(method: &str, route: &str) -> Result<Response, SpotifyError> {
          })
       };
       match attempt() {
-         Err(phoenix_runtime::fetch::FetchError::Platform { .. }) => {
+         Err(phoenix_runtime::fetch::FetchError::Platform { .. }) if retryable => {
             std::thread::sleep(Duration::from_millis(150));
             attempt()
          },
